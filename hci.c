@@ -1,527 +1,737 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * Based on the ssv6xxx driver:
- *   Copyright (c) 2015 South Silicon Valley Microelectronics Inc.
- *   Copyright (c) 2015 iComm Corporation
+ * ssv6xxx-ng - HCI: five hardware TX queues, resource accounting, interrupts
+ *
+ * The chip has five TX queues (0..3 = EDCA BK/BE/VI/VO, 4 = management). Each
+ * frame is only handed to SDIO while the firmware reports free pages, free TX
+ * IDs and room in that queue, which it publishes in ADR_TX_ID_ALL_INFO
+ * (queues 0..3) and ADR_TX_ID_ALL_INFO2 (queue 4).
+ *
+ * The low-threshold build of the vendor driver (CONFIG_SSV_TX_LOWTHRESHOLD) is
+ * the only configuration the shipped cfg selects and is what is implemented
+ * here: a single SSV6XXX_INT_RESOURCE_LOW interrupt wakes TX, instead of one
+ * interrupt per queue.
+ *
+ * Source: reference/ssv6xxx/hci/ssv_hci.c.
+ *
+ * Copyright (c) 2024 ssv6xxx-ng contributors
  */
 
-#include <linux/crc32.h>
+#include <linux/kernel.h>
+#include <linux/limits.h>
+#include <linux/skbuff.h>
 
-#include "ssv6051.h"
+#include "ssv6xxx_ng.h"
+#include "stats.h"
+#include "hci.h"
 
-/* Bit number of a TX queue within the interrupt mask. */
-static inline u32 ssv6051_hci_get_int_bitno(int txqid)
+/* ------------------------------------------------------------------------ */
+/* Interrupt mask bookkeeping                                               */
+/* ------------------------------------------------------------------------ */
+
+/* @mask counts enabled bits, as the vendor's ctrl_hci->int_mask does; the
+ * complement (1 = masked in the Fn1 INT_MASK register) is applied exactly
+ * once, by ssv6xxx_ng_irq_mask_to_reg(). */
+static void ssv6xxx_ng_hci_irq_setmask(struct ssv6xxx_ng_dev *d, u32 mask)
 {
-	if (txqid == SSV_HW_TXQ_NUM - 1)
-		return 1;
-	return txqid + 3;
+	/* Every mask writer holds hci_mutex; see ssv6xxx_ng_irq_setmask_nolock(). */
+	lockdep_assert_held(&d->hci_mutex);
+	ssv6xxx_ng_irq_setmask_nolock(d, ssv6xxx_ng_irq_mask_to_reg(mask));
 }
 
-static void ssv6051_hci_txq_init(struct ssv6051_dev *sdev)
+static void ssv6xxx_ng_hci_irq_register(struct ssv6xxx_ng_dev *d, u32 irq_mask)
 {
-	int i;
-
-	for (i = 0; i < SSV_HW_TXQ_NUM; i++) {
-		sdev->hw_txq[i].txq_no = i;
-		skb_queue_head_init(&sdev->hw_txq[i].qhead);
-		sdev->hw_txq[i].max_qsize = SSV_HW_TXQ_MAX_SIZE;
-		sdev->hw_txq[i].resum_thres = SSV_HW_TXQ_RESUME_THRES;
-		sdev->hw_txq[i].paused = false;
-		sdev->hw_txq[i].tx_pkt = 0;
-		sdev->hw_txq[i].tx_flags = 0;
-	}
-}
-
-static void ssv6051_hci_rx_rearm(struct work_struct *work);
-static void ssv6051_hci_tx_work(struct work_struct *work);
-static void ssv6051_hci_tx_retry(struct work_struct *work);
-
-int ssv6051_hci_init(struct ssv6051_dev *sdev)
-{
-	ssv_dbg(DBG_HCI, sdev->dev, "init\n");
-
-	sdev->int_mask = 0;
-	sdev->started = false;
-	ssv6051_hci_txq_init(sdev);
-
-	sdev->rx_buf = dev_alloc_skb(MAX_RX_FRAME_SIZE);
-	if (!sdev->rx_buf)
-		return -ENOMEM;
-
-	skb_queue_head_init(&sdev->rx_skb_q);
-
-	/* Parsing/delivery work: never touches the SDIO bus, so it cannot
-	 * contend with the IRQ thread for the host claim. */
-	sdev->wq = alloc_workqueue(SSV6051_DRV_NAME "-wq", WQ_UNBOUND, 1);
-	if (!sdev->wq) {
-		dev_kfree_skb(sdev->rx_buf);
-		sdev->rx_buf = NULL;
-		return -ENOMEM;
-	}
-	INIT_WORK(&sdev->rx_work, ssv6051_hci_rx_work);
-	INIT_DELAYED_WORK(&sdev->rx_rearm, ssv6051_hci_rx_rearm);
-	INIT_WORK(&sdev->tx_work, ssv6051_hci_tx_work);
-	INIT_DELAYED_WORK(&sdev->tx_retry, ssv6051_hci_tx_retry);
-
-	return 0;
-}
-
-void ssv6051_hci_deinit(struct ssv6051_dev *sdev)
-{
-	struct sk_buff *skb;
-	int i;
-
-	ssv_dbg(DBG_HCI, sdev->dev, "deinit\n");
-
-	ssv6051_hci_stop(sdev);
-
-	if (sdev->wq) {
-		cancel_work_sync(&sdev->rx_work);
-		cancel_delayed_work_sync(&sdev->rx_rearm);
-		cancel_work_sync(&sdev->tx_work);
-		cancel_delayed_work_sync(&sdev->tx_retry);
-		destroy_workqueue(sdev->wq);
-		sdev->wq = NULL;
-	}
-	/* Drain frames still queued in the TX queues and the RX queue. */
-	for (i = 0; i < SSV_HW_TXQ_NUM; i++) {
-		while ((skb = skb_dequeue(&sdev->hw_txq[i].qhead)) != NULL)
-			dev_kfree_skb(skb);
-	}
-	while ((skb = skb_dequeue(&sdev->rx_skb_q)) != NULL)
-		dev_kfree_skb(skb);
-	if (sdev->rx_buf) {
-		dev_kfree_skb(sdev->rx_buf);
-		sdev->rx_buf = NULL;
-	}
-}
-
-/* Send the power-save host command so the MCU stops using the SDIO
- * interface before the host disables the function (this also redirects
- * the RX flow engines to the trash can so no frame is pushed to a dying
- * host). Only meaningful once the firmware is loaded: call it from
- * remove, never from the probe error paths. */
-void ssv6051_hci_fw_sleep(struct ssv6051_dev *sdev)
-{
-	struct ssv6051_host_cmd *host_cmd;
-	struct sk_buff *skb;
-
-	/* No frame may reach the host while it is going away. */
-	ssv6051_sdio_write_reg(sdev, ADR_RX_FLOW_DATA,
-			       M_ENG_MACRX | (M_ENG_TRASH_CAN << 4));
-	ssv6051_sdio_write_reg(sdev, ADR_RX_FLOW_MNG,
-			       M_ENG_MACRX | (M_ENG_TRASH_CAN << 4));
-	ssv6051_sdio_write_reg(sdev, ADR_RX_FLOW_CTRL,
-			       M_ENG_MACRX | (M_ENG_TRASH_CAN << 4));
-
-	skb = dev_alloc_skb(SSV6051_HOST_CMD_HDR_LEN);
-	if (!skb)
-		return;
-	skb_put(skb, SSV6051_HOST_CMD_HDR_LEN);
-	host_cmd = (struct ssv6051_host_cmd *)skb->data;
-	memset(host_cmd, 0, SSV6051_HOST_CMD_HDR_LEN);
-	host_cmd->len = SSV6051_HOST_CMD_HDR_LEN;
-	host_cmd->c_type = HOST_CMD;
-	host_cmd->h_cmd = SSV6XXX_HOST_CMD_PS;
-	ssv6051_hci_send_cmd_skb(sdev, skb);
-	dev_kfree_skb(skb);
-}
-
-/* Pause/resume the card HW TX queues: mask bits 0-4 select TXQ0-4 and are written to
- * ADR_MTX_MISC_EN bits 16-20. Used around channel switches so no data
- * frame is in flight while the RF retunes; management frames live in
- * TXQ4 and are not paused by the EDCA mask. */
-static int ssv6051_hci_txq_pause_resume(struct ssv6051_dev *sdev,
-					u32 txq_mask, bool pause)
-{
+	unsigned long flags;
 	u32 regval;
-	int ret, txqid;
 
-	for (txqid = 0; txqid < SSV_HW_TXQ_NUM; txqid++) {
-		if (!(txq_mask & (1 << txqid)))
-			continue;
-		sdev->hw_txq[txqid].paused = pause;
-	}
-
-	ret = ssv6051_sdio_read_reg(sdev, ADR_MTX_MISC_EN, &regval);
-	if (ret)
-		return ret;
-	regval &= ~MTX_TXQ_PAUSE_MSK;
-	if (pause)
-		regval |= (txq_mask & 0x1F) << MTX_TXQ_PAUSE_SFT;
-	return ssv6051_sdio_write_reg(sdev, ADR_MTX_MISC_EN, regval);
+	mutex_lock(&d->hci_mutex);
+	spin_lock_irqsave(&d->int_lock, flags);
+	d->int_mask |= irq_mask;
+	regval = d->int_mask;
+	spin_unlock_irqrestore(&d->int_lock, flags);
+	smp_mb();
+	ssv6xxx_ng_hci_irq_setmask(d, regval);
+	mutex_unlock(&d->hci_mutex);
 }
 
-int ssv6051_hci_txq_pause(struct ssv6051_dev *sdev, u32 txq_mask)
+/*
+ * Rewrite the Fn1 mask from d->int_mask unconditionally, cache included.
+ *
+ * Used by the RX gap check (rx.c): when the card's register no longer holds
+ * what was written - the firmware is known to reset Fn1 registers on its own,
+ * which is why hci_start() and interface_reset() invalidate the cache - the
+ * cached write would be skipped forever and INT_RX would never assert again.
+ * Clearing the cache first is what makes the write happen; the value itself
+ * comes from int_mask like every other mask write.
+ */
+void ssv6xxx_ng_hci_irq_resync(struct ssv6xxx_ng_dev *d)
 {
-	return ssv6051_hci_txq_pause_resume(sdev, txq_mask, true);
+	unsigned long flags;
+	u32 regval;
+
+	mutex_lock(&d->hci_mutex);
+	d->int_mask_written_valid = false;
+	spin_lock_irqsave(&d->int_lock, flags);
+	regval = d->int_mask;
+	spin_unlock_irqrestore(&d->int_lock, flags);
+	ssv6xxx_ng_hci_irq_setmask(d, regval);
+	mutex_unlock(&d->hci_mutex);
 }
 
-int ssv6051_hci_txq_resume(struct ssv6051_dev *sdev, u32 txq_mask)
+/* ------------------------------------------------------------------------ */
+/* Queue plumbing                                                           */
+/* ------------------------------------------------------------------------ */
+
+int ssv6xxx_ng_hci_enqueue(struct ssv6xxx_ng_dev *d, struct sk_buff *skb,
+			   int txqid, u32 tx_flags)
 {
-	return ssv6051_hci_txq_pause_resume(sdev, txq_mask, false);
-}
+	struct ssv6xxx_ng_hw_txq *hw_txq;
+	int qlen;
 
-int ssv6051_hci_start(struct ssv6051_dev *sdev)
-{
-	int ret;
-
-	ssv_dbg(DBG_HCI, sdev->dev, "start\n");
-
-	ret = ssv6051_sdio_pmu_wakeup(sdev);
-	if (ret)
-		return ret;
-
-	/* Claim the SDIO IRQ here, not at probe: the card
-	 * interrupt is armed only at HCI start, i.e. after firmware,
-	 * HW init and channel setup. Claiming it earlier would enable the
-	 * card's function interrupt (CCCR IntEnable) while the card CPU is
-	 * still rebooting for the firmware checksum handshake.
-	 */
-	ret = ssv6051_sdio_irq_attach(sdev);
-	if (ret) {
-		ssv_err(sdev->dev, "SDIO claim IRQ failed (%d)\n", ret);
-		return ret;
-	}
-
-	ret = ssv6051_sdio_irq_status(sdev, &sdev->int_mask);
-	if (ret)
-		return ret;
-
-	/* Unmask only the interrupts we service: RX and SoC events.
-	 * INT_TX is the level "mgmt queue has room" interrupt: it is
-	 * almost always asserted and the TX work polls the card resources
-	 * itself, so leaving it unmasked makes the MMC IRQ thread spin and
-	 * starve every other SDIO user of the host claim (unmask it
-	 * only while frames are queued).
-	 * REG_INT_MASK is an SDIO function-1 register written with CMD52. */
-	sdev->int_mask = SSV6XXX_INT_RX | SSV6XXX_INT_SOC;
-	ret = ssv6051_sdio_write_byte(sdev, REG_INT_MASK,
-				      (u8)(~sdev->int_mask & 0xFF));
-	if (ret)
-		return ret;
-
-	sdev->started = true;
-	return 0;
-}
-
-void ssv6051_hci_stop(struct ssv6051_dev *sdev)
-{
-	ssv_dbg(DBG_HCI, sdev->dev, "stop\n");
-
-	if (!sdev->started)
-		return;
-
-	/* Mask all interrupt sources (CMD52 byte write), then detach the
-	 * IRQ at HCI stop.
-	 */
-	ssv6051_sdio_write_byte(sdev, REG_INT_MASK, 0xFF);
-	ssv6051_sdio_irq_detach(sdev);
-	sdev->int_mask = 0;
-	sdev->started = false;
-}
-
-int ssv6051_hci_send_cmd_skb(struct ssv6051_dev *sdev, struct sk_buff *skb)
-{
-	ssv_dbg(DBG_HCI, sdev->dev, "send cmd skb (%u bytes)\n", skb->len);
-	return ssv6051_sdio_write_data(sdev, skb->data, skb->len);
-}
-
-/* Card TX resource check: the free
- * TX pages/IDs read from the card must cover the frame, else the
- * firmware's TX handling overruns and wedges. Returns true when the
- * frame can be sent. */
-static bool ssv6051_hci_txq_has_resource(struct ssv6051_dev *sdev,
-					 int txqid, struct sk_buff *skb)
-{
-	static const u8 max_frame[SSV_HW_TXQ_NUM] = {
-		SSV6051_ID_Q0_OUT_QUEUE, SSV6051_ID_Q1_OUT_QUEUE,
-		SSV6051_ID_Q2_OUT_QUEUE, SSV6051_ID_Q3_OUT_QUEUE,
-		SSV6051_ID_MNG_QUEUE
-	};
-	u32 page_count, free_page, free_id, max_f;
-	int ret;
-
-	/* Page count formula expected by the firmware (the skb already
-	 * includes the 80-byte descriptor). */
-	page_count = skb->len + SSV6200_ALLOC_RSVD;
-	if (page_count & HW_MMU_PAGE_MASK)
-		page_count = (page_count >> HW_MMU_PAGE_SHIFT) + 1;
-	else
-		page_count = page_count >> HW_MMU_PAGE_SHIFT;
-
-	if (txqid == SSV_HW_TXQ_NUM - 1) {
-		struct ssv6051_hci_txq_info2 info;
-
-		ret = ssv6051_sdio_read_reg(sdev, ADR_TX_ID_ALL_INFO2,
-					    (u32 *)&info);
-		if (ret)
-			return true; /* don't stall on a read failure */
-		free_page = SSV6200_PAGE_TX_THRESHOLD - info.tx_use_page;
-		free_id = SSV6200_ID_TX_THRESHOLD - info.tx_use_id;
-		max_f = max_frame[txqid] - info.txq4_size;
-	} else {
-		struct ssv6051_hci_txq_info info;
-		u8 qsize;
-
-		ret = ssv6051_sdio_read_reg(sdev, ADR_TX_ID_ALL_INFO,
-					    (u32 *)&info);
-		if (ret)
-			return true;
-		free_page = SSV6200_PAGE_TX_THRESHOLD - info.tx_use_page;
-		free_id = SSV6200_ID_TX_THRESHOLD - info.tx_use_id;
-		switch (txqid) {
-		case 0: qsize = info.txq0_size; break;
-		case 1: qsize = info.txq1_size; break;
-		case 2: qsize = info.txq2_size; break;
-		default: qsize = info.txq3_size; break;
-		}
-		max_f = max_frame[txqid] - qsize;
-	}
-
-	return free_page >= page_count && free_id > 0 && max_f > 0;
-}
-
-/* TX worker: drains the HW TX queues and writes the frames to the
- * card. mac80211's .tx may run in ATOMIC context (softirq, tasklet,
- * wake_tx_queue), so the sleeping SDIO writes must never happen there:
- * .tx only enqueues and this work (process context) does the card I/O
- * — hence the split. */
-static void ssv6051_hci_tx_work(struct work_struct *work)
-{
-	struct ssv6051_dev *sdev = container_of(work, struct ssv6051_dev,
-					       tx_work);
-	struct sk_buff *skb;
-	int i, ret;
-
-	/* Management queue last-index first (probe requests during scan
-	 * live in TXQ4), then the EDCA queues. */
-	for (i = SSV_HW_TXQ_NUM - 1; i >= 0; i--) {
-		struct ssv6051_hw_txq *txq = &sdev->hw_txq[i];
-
-		while ((skb = skb_dequeue(&txq->qhead)) != NULL) {
-			if (!sdev->started) {
-				/* HCI stopped (interface down): the card IRQ is
-				 * detached, drop the leftovers instead of
-				 * writing to a possibly quiesced card. */
-				sdev->stats.tx_dropped++;
-				ieee80211_free_txskb(sdev->hw, skb);
-				continue;
-			}
-			if (!ssv6051_hci_txq_has_resource(sdev, i, skb)) {
-				/* Card TX resources exhausted: put the frame back
-				 * and retry later. */
-				skb_queue_head(&txq->qhead, skb);
-				queue_delayed_work(sdev->wq, &sdev->tx_retry,
-						   msecs_to_jiffies(20));
-				return;
-			}
-			ret = ssv6051_sdio_write_data(sdev, skb->data,
-						      skb->len);
-			if (ret) {
-				sdev->stats.tx_dropped++;
-				ssv_dbg(DBG_TX, sdev->dev,
-					"TXQ%d write failed (%d)\n",
-					i, ret);
-				ieee80211_free_txskb(sdev->hw, skb);
-				continue;
-			}
-			sdev->stats.tx_pkts++;
-
-			/* Return the frame to mac80211: strip the descriptor and
-			 * report a (fake) ACK. mac80211 owns the skb from here: it does
-			 * the accounting (iTXQ airtime/AQL debt is repaid only in
-			 * ieee80211_tx_status) and frees it. */
-			skb_pull(skb, sizeof(struct ssv6051_tx_desc));
-			ieee80211_tx_info_clear_status(IEEE80211_SKB_CB(skb));
-			IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_STAT_ACK;
-			IEEE80211_SKB_CB(skb)->status.ack_signal = 100;
-			ieee80211_tx_status_ni(sdev->hw, skb);
-		}
-	}
-}
-
-/* Retry the TX drain after a resource stall (the card frees pages/IDs
- * as its firmware completes the frames). */
-static void ssv6051_hci_tx_retry(struct work_struct *work)
-{
-	struct ssv6051_dev *sdev = container_of(work, struct ssv6051_dev,
-					       tx_retry.work);
-
-	if (sdev->started)
-		queue_work(sdev->wq, &sdev->tx_work);
-}
-
-int ssv6051_hci_tx_skb(struct ssv6051_dev *sdev, struct sk_buff *skb,
-		       int txqid, u32 flags)
-{
-	struct ssv6051_hw_txq *txq;
-
-	if (txqid < 0 || txqid >= SSV_HW_TXQ_NUM)
+	if (txqid < 0 || txqid >= SSV6XXX_NG_HW_TXQ_NUM) {
+		dev_err(d->dev, "ssv6xxx_ng: hci: bad queue %d\n", txqid);
 		return -EINVAL;
-
-	txq = &sdev->hw_txq[txqid];
-	txq->tx_flags = flags;
-
-	/* Atomic context here: queue only, never touch the card. */
-	if (skb_queue_len(&txq->qhead) >= txq->max_qsize) {
-		txq->paused = true;
-		ssv_dbg(DBG_HCI, sdev->dev, "TXQ%d full (%d frames)\n", txqid,
-			skb_queue_len(&txq->qhead));
-		return -ENOBUFS;
 	}
 
-	if (flags & HCI_FLAGS_ENQUEUE_HEAD)
-		skb_queue_head(&txq->qhead, skb);
-	else
-		skb_queue_tail(&txq->qhead, skb);
-	txq->tx_pkt++;
+	hw_txq = &d->hw_txq[txqid];
 
-	queue_work(sdev->wq, &sdev->tx_work);
+	if (tx_flags & SSV6XXX_NG_HCI_FLAGS_ENQUEUE_HEAD)
+		skb_queue_head(&hw_txq->qhead, skb);
+	else
+		skb_queue_tail(&hw_txq->qhead, skb);
+
+	qlen = skb_queue_len(&hw_txq->qhead);
+
+	if (!(tx_flags & SSV6XXX_NG_HCI_FLAGS_NO_FLOWCTRL) &&
+	    qlen >= hw_txq->max_qsize)
+		ssv6xxx_ng_tx_flow_control(d, hw_txq->txq_no, true);
+
+	/*
+	 * Kick the drain: hci_work() re-arms RESOURCE_LOW (so a resource-
+	 * starved leftover is retried when the firmware asserts it) and then
+	 * drains the queues. Every producer kicks — mac80211 frames via
+	 * tx_drain, A-MPDU flushes and BA-walk retries alike — so the TX path
+	 * never depends on RX activity and the firmware assert is needed only
+	 * for frames left queued on exhausted resources. The drain runs on
+	 * the dedicated TX workqueue (d->tx_wq): it is SDIO I/O only and must
+	 * not wait behind a mac80211 delivery on the ordered queue
+	 * (perf-plan.md item 2).
+	 */
+	queue_work(d->tx_wq, &d->hci_kick_work);
+
+	return qlen;
+}
+
+void ssv6xxx_ng_hci_txq_flush(struct ssv6xxx_ng_dev *d)
+{
+	struct ssv6xxx_ng_hw_txq *hw_txq;
+	struct sk_buff *skb;
+	int txqid;
+
+	for (txqid = 0; txqid < SSV6XXX_NG_HW_TXQ_NUM; txqid++) {
+		hw_txq = &d->hw_txq[txqid];
+		while ((skb = skb_dequeue(&hw_txq->qhead)))
+			ieee80211_free_txskb(d->hw, skb);
+	}
+}
+
+/* ------------------------------------------------------------------------ */
+/* Command path (host commands are not resource checked)                    */
+/* ------------------------------------------------------------------------ */
+
+int ssv6xxx_ng_hci_send_cmd(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
+{
+	int ret = ssv6xxx_ng_bus_write_skb(d, skb);
+
+	if (ret)
+		dev_err(d->dev, "ssv6xxx_ng: hci: command send failed %d\n",
+			ret);
+
+	return ret;
+}
+
+/* ------------------------------------------------------------------------ */
+/* Resource check + transmit                                                */
+/* ------------------------------------------------------------------------ */
+
+static int ssv6xxx_ng_hci_read_resource(struct ssv6xxx_ng_dev *d,
+					struct ssv6xxx_ng_hw_txq *hw_txq,
+					struct ssv6xxx_ng_hw_resource *res)
+{
+	int ret;
+
+	if (hw_txq->txq_no == SSV6XXX_NG_HW_TXQ_NUM - 1) {
+		struct ssv6xxx_ng_hci_txq_info2 info2;
+
+		ret = ssv6xxx_ng_read_reg(d, ADR_TX_ID_ALL_INFO2,
+					  (u32 *)&info2);
+		if (ret)
+			return ret;
+
+		if (info2.tx_use_page > SSV6XXX_NG_PAGE_TX_THRESHOLD ||
+		    info2.tx_use_id > ssv6xxx_ng_tx_id_threshold()) {
+			dev_err(d->dev, "ssv6xxx_ng: hci: firmware reports "
+				"pages %u ids %u\n", info2.tx_use_page,
+				info2.tx_use_id);
+			return -EIO;
+		}
+
+		res->free_tx_page = SSV6XXX_NG_PAGE_TX_THRESHOLD -
+				    info2.tx_use_page;
+		res->free_tx_id = ssv6xxx_ng_tx_id_threshold() -
+				  info2.tx_use_id;
+		res->max_tx_frame[SSV6XXX_NG_HW_TXQ_NUM - 1] =
+			SSV6XXX_NG_ID_MANAGER_QUEUE - info2.txq4_size;
+		return 0;
+	}
+
+	{
+		struct ssv6xxx_ng_hci_txq_info info;
+
+		ret = ssv6xxx_ng_read_reg(d, ADR_TX_ID_ALL_INFO,
+					  (u32 *)&info);
+		if (ret)
+			return ret;
+
+		if (info.tx_use_page > SSV6XXX_NG_PAGE_TX_THRESHOLD ||
+		    info.tx_use_id > ssv6xxx_ng_tx_id_threshold()) {
+			dev_err(d->dev, "ssv6xxx_ng: hci: firmware reports "
+				"pages %u ids %u\n", info.tx_use_page,
+				info.tx_use_id);
+			return -EIO;
+		}
+
+		res->free_tx_page = SSV6XXX_NG_PAGE_TX_THRESHOLD -
+				    info.tx_use_page;
+		res->free_tx_id = ssv6xxx_ng_tx_id_threshold() -
+				  info.tx_use_id;
+		res->max_tx_frame[0] = SSV6XXX_NG_ID_AC_BK_OUT_QUEUE -
+				       info.txq0_size;
+		res->max_tx_frame[1] = SSV6XXX_NG_ID_AC_BE_OUT_QUEUE -
+				       info.txq1_size;
+		res->max_tx_frame[2] = SSV6XXX_NG_ID_AC_VI_OUT_QUEUE -
+				       info.txq2_size;
+		res->max_tx_frame[3] = SSV6XXX_NG_ID_AC_VO_OUT_QUEUE -
+				       info.txq3_size;
+		return 0;
+	}
+}
+
+/*
+ * Hand out the frames of one hardware queue, appending what reached SDIO to
+ * @done. The completions are NOT delivered here: the caller holds the SDIO host
+ * for the whole drain round, and ssv6xxx_ng_tx_status_done() takes
+ * d->ampdu_mutex (through ampdu_sent()) - which would put the host claim above
+ * ampdu_mutex in the lock order and make the ISR thread and the RX stage wait
+ * on it. The caller completes @done once the host is released.
+ */
+static int ssv6xxx_ng_hci_xmit(struct ssv6xxx_ng_dev *d,
+			       struct ssv6xxx_ng_hw_txq *hw_txq, int max_count,
+			       struct ssv6xxx_ng_hw_resource *res,
+			       u32 *budget, struct sk_buff_head *done)
+{
+	struct sk_buff *skb;
+	int tx_count = 0, ret, page_count;
+
+	for (tx_count = 0; tx_count < max_count; tx_count++) {
+		if (!d->hci_start)
+			break;
+
+		skb = skb_dequeue(&hw_txq->qhead);
+		if (!skb)
+			break;
+
+		page_count = skb->len + SSV6XXX_NG_ALLOC_RSVD;
+		if (page_count & SSV6XXX_NG_HW_MMU_PAGE_MASK)
+			page_count = (page_count >>
+				      SSV6XXX_NG_HW_MMU_PAGE_SHIFT) + 1;
+		else
+			page_count >>= SSV6XXX_NG_HW_MMU_PAGE_SHIFT;
+
+		if (page_count > SSV6XXX_NG_PAGE_TX_THRESHOLD / 2)
+			dev_dbg(d->dev, "ssv6xxx_ng: hci: frame of %u bytes "
+				"needs %d pages (limit %d)\n",
+				skb->len, page_count,
+				SSV6XXX_NG_PAGE_TX_THRESHOLD / 2);
+
+		if (res->free_tx_page < (u32)page_count ||
+		    res->free_tx_id <= 0 ||
+		    res->max_tx_frame[hw_txq->txq_no] <= 0 ||
+		    *budget < (u32)page_count) {
+			/*
+			 * Why this round stops here, logged only once the drain
+			 * is already making no progress: the budget limit is
+			 * the normal pacing path (tx_burst_pages) and fires
+			 * every round under load, while pages/IDs/queue space
+			 * are the firmware holding resources. Without this the
+			 * drain gives up silently and dmesg shows the effect
+			 * (frames queued, none written) but not the cause.
+			 */
+			if (d->tx.stall_since)
+				dev_dbg(d->dev, "ssv6xxx_ng: hci: q%d held "
+					"back: %u bytes need %d pages, have "
+					"pages %u ids %d qleft %d budget %u\n",
+					hw_txq->txq_no, skb->len, page_count,
+					res->free_tx_page, res->free_tx_id,
+					res->max_tx_frame[hw_txq->txq_no],
+					*budget);
+			skb_queue_head(&hw_txq->qhead, skb);
+			break;
+		}
+
+		res->free_tx_page -= page_count;
+		res->free_tx_id--;
+		res->max_tx_frame[hw_txq->txq_no]--;
+		*budget -= page_count;
+
+		ret = ssv6xxx_ng_bus_write_skb(d, skb);
+		if (ret) {
+			dev_err(d->dev, "ssv6xxx_ng: hci: frame send failed "
+				"%d\n", ret);
+			/*
+			 * Give the pages, the ID and the queue slot back: the
+			 * frame never left, so keeping them spent would starve
+			 * the rest of the round and make a busy queue look
+			 * stalled to the stall detector.
+			 */
+			res->free_tx_page += page_count;
+			res->free_tx_id++;
+			res->max_tx_frame[hw_txq->txq_no]++;
+			*budget += page_count;
+			skb_queue_head(&hw_txq->qhead, skb);
+			break;
+		}
+
+		skb_queue_tail(done, skb);
+		hw_txq->tx_pkt++;
+		SSV6XXX_NG_STAT_INC(d, tx_frames);
+
+		/*
+		 * Resume from the flow-control state, not from a per-queue copy
+		 * of the last enqueue's flags: hw_txq->tx_flags was overwritten
+		 * by every enqueue (aggregates pass NO_FLOWCTRL, single MPDUs
+		 * do not), so whether a stopped queue was resumed depended on
+		 * who had enqueued last. tx_flow_control() is a no-op when the
+		 * queue is running.
+		 */
+		if (skb_queue_len(&hw_txq->qhead) < hw_txq->resum_thres)
+			ssv6xxx_ng_tx_flow_control(d, hw_txq->txq_no, false);
+	}
+
+	return tx_count;
+}
+
+/*
+ * Stall probe: one sample per second while the drain makes no progress with
+ * frames still queued, so a card that has gone silent is still diagnosed.
+ *
+ * The drain tail alone cannot do this: it runs only when something kicks it
+ * (an enqueue or a RESOURCE_LOW assert), and the failure it is meant to report
+ * is precisely the one where the firmware stops asserting. On hardware
+ * (2026-12) the drain stopped with 18 MPDUs queued and 0 frames written, the
+ * card sent no beacon and no BA for the next 800 ms, and tx_stalls stayed 0:
+ * the one dump that would have told a page leak from an ID leak never fired.
+ *
+ * The sample carries both raw words and their decoded fields. Repetition is
+ * the point - the open question from 2025-11 is whether the counters still
+ * move while the card is otherwise dead - so the probe re-arms itself, but
+ * only SSV6XXX_NG_STALL_PROBES times per stall.
+ */
+#define SSV6XXX_NG_STALL_PROBES		10
+
+static void ssv6xxx_ng_hci_stall_probe(struct work_struct *work)
+{
+	struct ssv6xxx_ng_dev *d = container_of(work, struct ssv6xxx_ng_dev,
+						stall_probe.work);
+	struct ssv6xxx_ng_hci_txq_info info;
+	struct ssv6xxx_ng_hci_txq_info2 info2;
+	unsigned int q, queued[SSV6XXX_NG_HW_TXQ_NUM];
+	bool busy = false;
+
+	memset(&info, 0, sizeof(info));
+	memset(&info2, 0, sizeof(info2));
+
+	mutex_lock(&d->tx.drain_mutex);
+
+	for (q = 0; q < SSV6XXX_NG_HW_TXQ_NUM; q++) {
+		queued[q] = skb_queue_len(&d->hw_txq[q].qhead);
+		busy = busy || queued[q];
+	}
+
+	/*
+	 * Progress since arming (or a teardown): nothing to report, and no
+	 * re-arm. Not a watchdog - it never resets anything, it only samples.
+	 */
+	if (!busy || !d->hci_start || !d->tx.stall_since) {
+		d->tx.stall_since = 0;
+		d->tx.stall_reported = false;
+		mutex_unlock(&d->tx.drain_mutex);
+		return;
+	}
+
+	SSV6XXX_NG_STAT_INC(d, tx_stalls);
+	d->stall_probes++;
+
+	ssv6xxx_ng_read_reg(d, ADR_TX_ID_ALL_INFO, (u32 *)&info);
+	ssv6xxx_ng_read_reg(d, ADR_TX_ID_ALL_INFO2, (u32 *)&info2);
+
+	dev_err(d->dev, "ssv6xxx_ng: hci: TX stalled %ums (probe %u/%u): "
+		"pages %u/%u ids %u/%u txq0..3 %u/%u/%u/%u txq4 %u "
+		"(id threshold %u)\n",
+		jiffies_to_msecs(jiffies - d->tx.stall_since),
+		d->stall_probes, SSV6XXX_NG_STALL_PROBES,
+		info.tx_use_page, info2.tx_use_page,
+		info.tx_use_id, info2.tx_use_id,
+		info.txq0_size, info.txq1_size, info.txq2_size,
+		info.txq3_size, info2.txq4_size,
+		ssv6xxx_ng_tx_id_threshold());
+	dev_err(d->dev, "ssv6xxx_ng: hci: backlog %u/%u/%u/%u/%u frames, "
+		"hci_start %u\n", queued[0], queued[1], queued[2], queued[3],
+		queued[4], d->hci_start);
+
+	if (d->stall_probes >= SSV6XXX_NG_STALL_PROBES) {
+		/* Bounded: stop sampling this stall until the queues move. */
+		d->tx.stall_since = 0;
+		d->tx.stall_reported = true;
+		mutex_unlock(&d->tx.drain_mutex);
+		dev_err(d->dev, "ssv6xxx_ng: hci: stall persists after %u "
+			"samples, no further probes until the queues move\n",
+			d->stall_probes);
+		return;
+	}
+
+	mutex_unlock(&d->tx.drain_mutex);
+
+	queue_delayed_work(d->tx_wq, &d->stall_probe, HZ);
+}
+
+/*
+ * TX kick: runs in process context on the dedicated TX workqueue (d->tx_wq),
+ * from hci_kick_work — queued by every hci_enqueue() and by the SDIO ISR on a
+ * RESOURCE_LOW assert. It performs no mac80211 delivery - single-MPDU
+ * completions defer to tx_done_work on the ordered workqueue - which is what
+ * allows it to run while the mac80211 delivery of a previous batch is still
+ * in flight, and never behind it (perf-plan.md item 2).
+ *
+ * ADR_TX_ID_ALL_INFO carries the room of all four EDCA queues at once, so it
+ * is read once per drain and the accounting is shared across queues 0..3:
+ * hci_xmit() subtracts what it sends locally, so a queue later in the round
+ * sees the pages and IDs the earlier ones consumed. Re-reading the register
+ * per queue would return the same values anyway — the firmware updates it
+ * only as it drains its own queues. The management queue has its own
+ * register, ADR_TX_ID_ALL_INFO2, read once for it as well.
+ */
+static void ssv6xxx_ng_hci_do_tx(struct ssv6xxx_ng_dev *d)
+{
+	struct ssv6xxx_ng_hw_resource res_edca, res_mgmt;
+	bool have_edca = false, have_mgmt = false;
+	struct sk_buff_head done;
+	int q_num, tx_count = 0;
+	u32 budget;
+	bool busy = false;
+	unsigned long flags;
+
+	skb_queue_head_init(&done);
+
+	/* tx_work and rx_work can both get here; keep the order. */
+	mutex_lock(&d->tx.drain_mutex);
+
+	/*
+	 * One host claim for the whole drain, instead of a claim/release
+	 * pair per frame: under mixed traffic each pair was a potential
+	 * handoff with the RX read stage or the SDIO IRQ thread. The
+	 * callees (read_reg, bus_write) still claim - a nested claim on the
+	 * already-held host is only a counter bump, so this changes nothing
+	 * for them. The hold is bounded by the queued frames (a full drain
+	 * of the 64-frame queues is a few ms at 50 MHz); the price is that
+	 * an RX burst waits for the drain to finish instead of interleaving
+	 * frame by frame.
+	 */
+	sdio_claim_host(d->func);
+
+	/*
+	 * Per-round page budget: at most one max-size aggregate (64 pages of
+	 * the 126-page pool) per drain round. A burst of 2-3 such aggregates
+	 * handed back-to-back is what preceded the firmware wedge of 2025-11
+	 * (bidir: ISR storm on a latched RESOURCE_LOW, then the card stopped
+	 * answering). The remainder of the queue waits for the next kick -
+	 * with frames still queued the RESOURCE_LOW mask stays armed, so the
+	 * firmware re-kicks the drain as it releases pages.
+	 */
+	budget = ssv6xxx_ng_tx_burst_pages();
+	if (!budget)
+		budget = UINT_MAX;
+
+	for (q_num = SSV6XXX_NG_HW_TXQ_NUM - 1; q_num >= 0; q_num--) {
+		struct ssv6xxx_ng_hw_txq *hw_txq = &d->hw_txq[q_num];
+		struct ssv6xxx_ng_hw_resource *res;
+		int max = skb_queue_len(&hw_txq->qhead);
+
+		if (!max)
+			continue;
+
+		if (hw_txq->txq_no == SSV6XXX_NG_HW_TXQ_NUM - 1) {
+			if (!have_mgmt) {
+				if (ssv6xxx_ng_hci_read_resource(d, hw_txq,
+								 &res_mgmt))
+					continue;
+				have_mgmt = true;
+			}
+			res = &res_mgmt;
+		} else {
+			if (!have_edca) {
+				if (ssv6xxx_ng_hci_read_resource(d, hw_txq,
+								 &res_edca))
+					continue;
+				have_edca = true;
+				/*
+				 * What the aggregation sizes its containers on
+				 * (ampdu.c, ssv6xxx_ng_ampdu_max_container()):
+				 * this is the firmware's free page count for
+				 * the EDCA queues, before this round spends
+				 * any of it. A-MPDU data traffic uses EDCA
+				 * only, so the management read below does not
+				 * update it.
+				 */
+				WRITE_ONCE(d->sh.tx_page_free,
+					   res_edca.free_tx_page);
+			}
+			res = &res_edca;
+		}
+
+		tx_count += ssv6xxx_ng_hci_xmit(d, hw_txq, max, res, &budget,
+					       &done);
+	}
+
+	sdio_release_host(d->func);
+
+	/*
+	 * Completions now, with the host released: tx_status_done() takes
+	 * d->ampdu_mutex to mark an aggregate SENT, and doing that inside the
+	 * claim put the host above ampdu_mutex for the ISR thread and the RX
+	 * stage to queue behind.
+	 */
+	if (!skb_queue_empty(&done))
+		ssv6xxx_ng_tx_status_done(d, &done);
+
+	mutex_lock(&d->hci_mutex);
+	spin_lock_irqsave(&d->int_lock, flags);
+	for (q_num = SSV6XXX_NG_HW_TXQ_NUM - 1; q_num >= 0; q_num--) {
+		if (skb_queue_len(&d->hw_txq[q_num].qhead) > 0) {
+			busy = true;
+			break;
+		}
+	}
+	/*
+	 * One mask decision per round, not two. hci_work() used to re-arm
+	 * RESOURCE_LOW before the drain and this tail masks it off when nothing
+	 * is left, i.e. two cached CMD52 writes (plus two hci_mutex
+	 * acquisitions) per TX kick. The bit only has to be armed while frames
+	 * are still queued - then the firmware asserts it as it frees pages -
+	 * and the arming done here is equally valid: a frame enqueued after
+	 * this check queues its own hci_kick_work.
+	 */
+	if (busy) {
+		u32 regval;
+
+		d->int_mask |= SSV6XXX_NG_INT_RESOURCE_LOW;
+		regval = d->int_mask;
+		spin_unlock_irqrestore(&d->int_lock, flags);
+		/*
+		 * ssv6xxx_ng_irq_setmask_nolock() skips the write when the
+		 * register already holds it, so a drain that left frames
+		 * queued behind an armed bit costs nothing.
+		 */
+		ssv6xxx_ng_hci_irq_setmask(d, regval);
+	} else {
+		u32 regval;
+
+		d->int_mask &= ~(SSV6XXX_NG_INT_RESOURCE_LOW |
+				 SSV6XXX_NG_INT_TX);
+		regval = d->int_mask;
+		spin_unlock_irqrestore(&d->int_lock, flags);
+		ssv6xxx_ng_hci_irq_setmask(d, regval);
+	}
+	mutex_unlock(&d->hci_mutex);
+
+	/*
+	 * Stall bookkeeping (fields are drain_mutex-serialised): a non-empty
+	 * queue and a round that wrote nothing means the firmware is holding
+	 * pages/IDs without releasing them. The dump itself comes from the
+	 * stall probe one second later - it has to, because the state that
+	 * needs reporting is exactly the one where nothing kicks this tail
+	 * again (see ssv6xxx_ng_hci_stall_probe()).
+	 *
+	 * Arming is once per stall: the probe owns stall_since until progress
+	 * clears it, and stall_reported keeps a stall it gave up on from being
+	 * re-armed forever.
+	 */
+	if (busy && !tx_count) {
+		if (!d->tx.stall_since && !d->tx.stall_reported) {
+			d->tx.stall_since = jiffies;
+			d->stall_probes = 0;
+			queue_delayed_work(d->tx_wq, &d->stall_probe, HZ);
+		}
+	} else {
+		d->tx.stall_since = 0;
+		d->tx.stall_reported = false;
+		cancel_delayed_work(&d->stall_probe);
+	}
+
+	mutex_unlock(&d->tx.drain_mutex);
+
+	if (tx_count)
+		dev_dbg(d->dev, "ssv6xxx_ng: hci: %d frames handed to sdio\n",
+			tx_count);
+}
+
+/*
+ * TX kick from hci_enqueue() (every producer) and from the SDIO ISR on a
+ * RESOURCE_LOW assert: drain, and let do_tx() leave the resource-low bit armed
+ * exactly while frames are still queued. Arming here as well cost a second
+ * cached CMD52 write plus a second hci_mutex acquisition per kick; the
+ * firmware's assert is latched in INT_STATUS, so arming after the drain that
+ * ran out of resources is not too late.
+ */
+void ssv6xxx_ng_hci_work(struct ssv6xxx_ng_dev *d)
+{
+	if (!d->hci_start)
+		return;
+
+	ssv6xxx_ng_hci_do_tx(d);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Start / stop                                                             */
+/* ------------------------------------------------------------------------ */
+
+int ssv6xxx_ng_hci_start(struct ssv6xxx_ng_dev *d)
+{
+	int ret;
+
+	/*
+	 * The firmware was just downloaded (->start): the Fn1 registers may
+	 * have been reset with it, so the mask cache cannot be trusted.
+	 */
+	d->int_mask_written_valid = false;
+
+	/* Nothing may be delivered before the handler exists. */
+	ret = ssv6xxx_ng_irq_claim(d);
+	if (ret)
+		return ret;
+
+	d->int_mask = SSV6XXX_NG_INT_RX | SSV6XXX_NG_INT_RESOURCE_LOW;
+	d->hci_start = true;
+
+	/*
+	 * The firmware was just re-downloaded: it holds no frame, so the whole
+	 * page pool is free until the first drain says otherwise. Without this
+	 * an ifup would inherit the previous session's last reading and build
+	 * undersized aggregates until a drain round refreshed it.
+	 */
+	WRITE_ONCE(d->sh.tx_page_free, SSV6XXX_NG_PAGE_TX_THRESHOLD);
+
+	ssv6xxx_ng_hci_irq_register(d, SSV6XXX_NG_INT_RESOURCE_LOW);
+
+	dev_dbg(d->dev, "ssv6xxx_ng: sdio init: HCI started, mask 0x%08x\n",
+		d->int_mask);
+
+	/* Kick the firmware so it starts polling its queues. */
+	ssv6xxx_ng_irq_trigger(d);
+
 	return 0;
 }
 
-/* Read frames from the chip. Each frame gets
- * its own skb, queued for parsing in the RX work (which does no SDIO
- * I/O). The loop runs while the card reports RX pending, up to 32
- * frames. If the card keeps reporting the SAME packet length, the
- * firmware is not popping the packet from its FIFO (it died or is
- * stuck): bail out and mask the RX interrupt, or the MMC irq thread
- * would livelock on this handler with the host claim held forever.
- * The rearm work un-masks it after a delay to give the card a chance
- * to recover. */
-#define RX_STALL_REPEATS 16
-#define RX_STALL_REARM_MS 1000
-#define RX_DEBUG_FIRST_FRAMES 8
-
-static void ssv6051_hci_rx_rearm(struct work_struct *work)
+void ssv6xxx_ng_hci_stop(struct ssv6xxx_ng_dev *d)
 {
-	struct ssv6051_dev *sdev = container_of(work, struct ssv6051_dev,
-						rx_rearm.work);
-	u32 mask;
+	unsigned long flags;
 
-	/* Un-mask RX again (REG_INT_MASK: 1 = masked). */
-	mask = SSV6XXX_INT_RX | SSV6XXX_INT_SOC;
-	ssv6051_sdio_write_byte(sdev, REG_INT_MASK, (u8)~mask & 0xFF);
-	ssv_dbg(DBG_HCI, sdev->dev, "RX interrupt re-armed\n");
-}
-
-static void ssv6051_hci_rx_poll(struct ssv6051_dev *sdev)
-{
-	struct sk_buff *skb;
-	size_t len;
-	int ret, cnt;
-	u32 status, crc;
-	int same = 0;
-	bool stalled = false;
-
-	for (cnt = 0; cnt < 32; cnt++) {
-		ret = ssv6051_sdio_irq_status(sdev, &status);
-		if (ret)
-			break;
-
-		if (!(status & SSV6XXX_INT_RX))
-			break;
-
-		len = MAX_RX_FRAME_SIZE;
-		ret = ssv6051_sdio_read_data(sdev, sdev->rx_buf->data, &len);
-		if (ret) {
-			ssv_dbg(DBG_RX, sdev->dev, "RX read failed (%d)\n", ret);
-			break;
-		}
-		if (len == 0)
-			break;
-
-		/* Pop-stall detection: the card keeps handing out the same
-		 * packet, i.e. the firmware is not consuming its RX FIFO.
-		 * Beacons from the same AP share both length and the leading
-		 * bytes, so the packet is considered the same only on a full
-		 * CRC match: if so the RX interrupt is masked and retried
-		 * later. */
-		crc = crc32_le(~0, sdev->rx_buf->data, len);
-		if (len == sdev->rx_last_len && crc == sdev->rx_last_crc) {
-			if (++same >= RX_STALL_REPEATS) {
-				ssv_warn(sdev->dev,
-					 "card not popping RX packet (len %zu repeated %d times): firmware not servicing the RX FIFO, masking RX\n",
-					 len, same);
-				stalled = true;
-				break;
-			}
-		} else {
-			same = 0;
-			sdev->rx_last_len = len;
-			sdev->rx_last_crc = crc;
-		}
-
-		/* Hand the buffer to the queue: parsing and mac80211 delivery
-		 * happen in the RX work, which does no SDIO I/O, keeping
-		 * the parsing off the interrupt context. */
-		skb = sdev->rx_buf;
-		skb_put(skb, len);
-		sdev->rx_buf = dev_alloc_skb(MAX_RX_FRAME_SIZE);
-		if (!sdev->rx_buf) {
-			ssv_err(sdev->dev, "RX buffer allocation failure\n");
-			sdev->rx_buf = skb;
-			break;
-		}
-
-		sdev->stats.rx_pkts++;
-		/* One line per frame is affordable even on a slow console (the
-		 * hex dumps in rx.c are the expensive part and stay gated to the
-		 * first frames). */
-		ssv_dbg(DBG_RX, sdev->dev, "RX frame %u bytes\n", (u32)len);
-
-		skb_queue_tail(&sdev->rx_skb_q, skb);
-	}
-
-	if (stalled) {
-		/* Mask RX at the card (REG_INT_MASK: 1 = masked). */
-		ssv6051_sdio_write_byte(sdev, REG_INT_MASK,
-					(u8)~SSV6XXX_INT_SOC & 0xFF);
-		queue_delayed_work(sdev->wq, &sdev->rx_rearm,
-				   msecs_to_jiffies(RX_STALL_REARM_MS));
-	}
-}
-
-/* Parse and deliver the queued frames: NO SDIO I/O here, so this work
- * can never starve the SDIO host claim (the frames were already read by
- * the IRQ handler). */
-void ssv6051_hci_rx_work(struct work_struct *work)
-{
-	struct ssv6051_dev *sdev = container_of(work, struct ssv6051_dev,
-						rx_work);
-	struct sk_buff *skb;
-
-	while ((skb = skb_dequeue(&sdev->rx_skb_q)) != NULL)
-		ssv6051_rx_process(sdev, skb);
-}
-
-/* SDIO interrupt handler, called from the MMC core sdio_irq_thread which
- * already holds the SDIO host claim.
- * The RX frames are read INLINE here: deferring them to a workqueue
- * would require re-claiming the host, and with the card interrupting
- * continuously the MMC thread would keep the claim almost permanently,
- * starving (livelock) both the worker and any other SDIO user (e.g. the
- * channel tuning in .config). */
-void ssv6051_hci_irq_handler(struct ssv6051_dev *sdev)
-{
-	u32 status;
-	int ret;
-
-	ret = ssv6051_sdio_irq_status(sdev, &status);
-	if (ret)
+	if (!d->hci_start)
 		return;
 
-	sdev->stats.isr_count++;
-	if (status & SSV6XXX_INT_RX)
-		sdev->stats.isr_rx_count++;
-	if (status & SSV6XXX_INT_TX)
-		sdev->stats.isr_tx_count++;
-	if (status & SSV6XXX_INT_SOC)
-		sdev->stats.isr_miss_count++;
+	/*
+	 * Quiesce the drain before touching the mask, not after: a kick that
+	 * is already running re-arms RESOURCE_LOW in its tail (do_tx() writes
+	 * the mask when it leaves frames queued), so masking first would be
+	 * undone by it and the register would end up with sources enabled in a
+	 * card the driver believes fully masked. With hci_start clear the work
+	 * returns immediately, so a kick re-queued by an ISR that is still
+	 * installed (the IRQ is released below) is harmless.
+	 */
+	d->hci_start = false;
+	cancel_work_sync(&d->hci_kick_work);
+	/*
+	 * The probe reads registers, so it must be gone before the SDIO
+	 * teardown; it exits on hci_start alone, but a sample already inside
+	 * read_reg() has to finish, hence the sync.
+	 */
+	cancel_delayed_work_sync(&d->stall_probe);
+	d->tx.stall_since = 0;
+	d->tx.stall_reported = false;
 
-	if (status & SSV6XXX_INT_RX) {
-		ssv6051_hci_rx_poll(sdev);
-		queue_work(sdev->wq, &sdev->rx_work);
+	/*
+	 * Every other reader and writer of int_mask holds int_lock; the
+	 * remaining writers are gone, so the store and the mask write below
+	 * cannot be undone.
+	 */
+	spin_lock_irqsave(&d->int_lock, flags);
+	d->int_mask = 0;
+	spin_unlock_irqrestore(&d->int_lock, flags);
+
+	/*
+	 * int_mask counts enabled bits, so 0 means "nothing enabled" and the
+	 * register takes the complement (0xff). Writing the complement of
+	 * 0xffffffff would truncate to 0x00 and enable all interrupts instead.
+	 */
+	mutex_lock(&d->hci_mutex);
+	ssv6xxx_ng_hci_irq_setmask(d, 0);
+	mutex_unlock(&d->hci_mutex);
+
+	/* Masked first, so the handler cannot run again. */
+	ssv6xxx_ng_irq_release(d);
+
+	dev_dbg(d->dev, "ssv6xxx_ng: sdio init: HCI stopped\n");
+}
+
+/*
+ * TX drain kicked by hci_enqueue() (every producer) and by the SDIO ISR on a
+ * RESOURCE_LOW assert: the vendor runs _do_tx() inline in the ISR thread
+ * (ssv6xxx_hci_isr, the shipped build has
+ * no ENABLE_WAKE_IO_ISR_WHEN_HCI_ENQUEUE so the firmware assert is the only
+ * TX kick), here the same drain runs on the ordered wq instead of doing SDIO
+ * I/O in the ISR thread. do_tx() masks RESOURCE_LOW off when the queues are
+ * empty, which is what stops a latched assert from re-firing DAT1 forever.
+ */
+static void ssv6xxx_ng_hci_kick_work(struct work_struct *work)
+{
+	struct ssv6xxx_ng_dev *d = container_of(work, struct ssv6xxx_ng_dev,
+						hci_kick_work);
+
+	ssv6xxx_ng_hci_work(d);
+}
+
+int ssv6xxx_ng_hci_alloc(struct ssv6xxx_ng_dev *d)
+{
+	unsigned int i;
+
+	INIT_WORK(&d->hci_kick_work, ssv6xxx_ng_hci_kick_work);
+	INIT_DELAYED_WORK(&d->stall_probe, ssv6xxx_ng_hci_stall_probe);
+
+	for (i = 0; i < SSV6XXX_NG_HW_TXQ_NUM; i++) {
+		struct ssv6xxx_ng_hw_txq *q = &d->hw_txq[i];
+
+		memset(q, 0, sizeof(*q));
+		skb_queue_head_init(&q->qhead);
+		q->txq_no = i;
+		q->max_qsize = SSV6XXX_NG_HW_TXQ_MAX_SIZE;
+		q->resum_thres = SSV6XXX_NG_HW_TXQ_RESUME_THRES;
 	}
+
+	return 0;
+}
+
+void ssv6xxx_ng_hci_free(struct ssv6xxx_ng_dev *d)
+{
+	ssv6xxx_ng_hci_stop(d);
+	ssv6xxx_ng_hci_txq_flush(d);
 }

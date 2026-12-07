@@ -1,25 +1,47 @@
 # SPDX-License-Identifier: GPL-2.0
 #
-# ssv6xxx-ng - out-of-tree build for the SSV6051 WLAN driver
+# ssv6xxx-ng - out-of-tree kbuild for the SSV6051 WLAN driver
 #
-# Usage:
-#   make                          # build against the running kernel
-#   make KDIR=/path/to/kernel     # build against a specific kernel tree
-#   make install                  # install the module
-#   make clean
+#   make -C /path/to/linux M=$PWD modules
 #
-KERNELRELEASE ?= $(shell uname -r)
-KDIR ?= /lib/modules/$(KERNELRELEASE)/build
+# Produces ssv6xxx-ng.ko. The module name has a dash, so the objects list is
+# ssv6xxx-ng-y (kbuild translates the dash to an underscore for the .ko).
 
-obj-m += ssv6051.o
-ssv6051-objs := main.o sdio.o fw.o efuse.o init.o hci.o key.o tx.o rx.o debugfs.o
+ifdef KERNELRELEASE
+
+obj-m += ssv6xxx-ng.o
+
+ssv6xxx-ng-y := main.o \
+		sdio.o \
+		hci.o \
+		firmware.o \
+		init.o \
+		efuse.o \
+		tx.o \
+		rx.o \
+		ampdu.o \
+		sec.o \
+		util.o \
+		ssv6051q_p1.o \
+		ssv6051q_p2.o \
+		ssv6051z.o \
+		ssv6051p.o \
+		phy_tables.o \
+		stats.o
 
 ccflags-y += -I$(src)
-# Compile dev_dbg() in: the ssv6051 debug= module parameter still gates
-# what is actually printed (see ssv6051.h DBG_* flags).
-ccflags-y += -DDEBUG
+ccflags-y += -I$(src)/regs
 
-.PHONY: all modules install clean check
+# CONFIG_DYNAMIC_DEBUG_CORE alone only gives module support to modules that
+# opt in; this is how they opt in.
+ccflags-$(CONFIG_DYNAMIC_DEBUG_CORE) += -DDYNAMIC_DEBUG_MODULE
+
+else
+
+KDIR ?= /lib/modules/$(shell uname -r)/build
+MAKE ?= make
+
+.PHONY: all modules clean install
 
 all: modules
 
@@ -32,5 +54,4 @@ install: modules
 clean:
 	$(MAKE) -C $(KDIR) M=$(CURDIR) clean
 
-check: modules
-	@echo "Build OK (kernel $(KERNELRELEASE))"
+endif

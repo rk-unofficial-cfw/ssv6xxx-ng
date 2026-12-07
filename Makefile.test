@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-2.0
+#
+# Userspace unit tests for the kernel-independent helpers (util.c).
+#
+#   make -f Makefile.test test
+
+CC ?= cc
+CFLAGS ?= -O2 -Wall -Wextra -Werror -std=gnu11
+FW ?= ../firmware/ssv6051-sw.bin
+
+BIN := tests/test_util
+
+.PHONY: all test clean
+
+all: $(BIN)
+
+$(BIN): tests/test_main.c util.c util.h
+	$(CC) $(CFLAGS) -I. -o $@ tests/test_main.c util.c
+
+test: $(BIN)
+	./$(BIN)
+	./$(BIN) -f $(FW)
+
+clean:
+	rm -f $(BIN)

@@ -1,233 +1,218 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 /*
- * eFuse read sequence:
- *   - enable efuse controller (0xC0000328 <- 0x11)
- *   - read chip identity from SSV_EFUSE_ID_RAW_DATA_BASE
- *   - read the raw map section by section through SSV_EFUSE_READ_SWITCH /
- *     SSV_EFUSE_RAW_DATA_BASE
- *   - parse the map into calibration values and MAC address
- *   - restore the efuse controller mode on exit
+ * ssv6xxx-ng - chip identity and efuse
  *
- * Based on the ssv6xxx driver:
- *   Copyright (c) 2015 South Silicon Valley Microelectronics Inc.
- *   Copyright (c) 2015 iComm Corporation
+ * Chip identity: the four CHIP_ID registers give a 16-character ASCII factory
+ * tag, read in reverse order and byte-swapped per word. The efuse then holds
+ * the revision word that selects the PHY/RF tables plus the MAC address and
+ * the per-part calibration values.
+ *
+ * Source: reference/ssv6xxx/smac/init.c (CHIP ID / CHIP TAG block) and
+ * reference/ssv6xxx/smac/efuse.c (read_efuse, parser_efuse,
+ * efuse_read_all_map). The map decoder is unit tested in util.c.
+ *
+ * Copyright (c) 2024 ssv6xxx-ng contributors
  */
 
+#include <linux/kernel.h>
 #include <linux/etherdevice.h>
 
-#include "ssv6051.h"
+#include "ssv6xxx_ng.h"
+#include "efuse.h"
 
-#define EFUSE_CTRL_MODE_REG   0xC0000328
-#define EFUSE_CTRL_MODE_ON    0x11
-#define EFUSE_CTRL_MODE_OFF   0x1800000Au
+/* Vendor efuse register map (reference smac/efuse.h). */
+#define SSV_EFUSE_ID_READ_SWITCH	0xC2000128
+#define SSV_EFUSE_ID_RAW_DATA_BASE	0xC200014C
+#define SSV_EFUSE_READ_SWITCH		0xC200012C
+#define SSV_EFUSE_RAW_DATA_BASE		0xC2000150
+#define SSV_EFUSE_ACCESS_ENABLE		0xC0000328
+#define SSV_EFUSE_ACCESS_ENABLE_VAL	0x11
+#define SSV_EFUSE_ACCESS_RESTORE	0x1800000a
 
-/* Item table layout: { offset, byte_cnts }
- * indexed by enum ssv6051_efuse_item_id. */
-static const struct {
-	u8 offset;
-	u8 byte_cnts;
-} ssv6051_efuse_layout[SSV6051_EFUSE_ITEMS] = {
-	[EFUSE_R_CALIBRATION_RESULT]     = { 4, 0 },
-	[EFUSE_SAR_RESULT]               = { 4, 8 },
-	[EFUSE_MAC]                      = { 4, 8 },
-	[EFUSE_CRYSTAL_FREQUENCY_OFFSET] = { 4, 48 },
-	[EFUSE_TX_POWER_INDEX_1]         = { 4, 8 },
-	[EFUSE_TX_POWER_INDEX_2]         = { 4, 8 },
-};
+/* EFUSE_HWSET_MAX_SIZE (256 - 32) / 8. */
+#define SSV_EFUSE_MAP_LEN		((256 - 32) / 8)
 
-static int ssv6051_efuse_ctrl_mode(struct ssv6051_dev *sdev, u32 mode)
+/* LBYTESWAP/LONGSWAP of the vendor init. */
+#define LBYTESWAP(a) ((((a) & 0x00ff00ff) << 8) | \
+		      (((a) & 0xff00ff00) >> 8))
+#define LONGSWAP(a) ((u32)((LBYTESWAP(a) << 16) | (LBYTESWAP(a) >> 16)))
+
+/* 64-bit IC lot/timestamp register pair, logged only. */
+int ssv6xxx_ng_read_chip_tag(struct ssv6xxx_ng_dev *d)
 {
+	u32 tag0 = 0, tag1 = 0;
 	int ret;
 
-	ret = ssv6051_sdio_write_reg(sdev, EFUSE_CTRL_MODE_REG, mode);
-	if (ret) {
-		ssv_err(sdev->dev, "efuse controller mode 0x%x failed (%d)\n",
-			mode, ret);
+	ret = ssv6xxx_ng_read_reg(d, ADR_IC_TIME_TAG_0, &tag0);
+	if (ret)
 		return ret;
-	}
-	ssv_dbg(DBG_EFUSE, sdev->dev, "efuse controller mode 0x%x\n", mode);
+	ret = ssv6xxx_ng_read_reg(d, ADR_IC_TIME_TAG_1, &tag1);
+	if (ret)
+		return ret;
+
+	d->sh.chip_tag = ((u64)tag1 << 32) | tag0;
 	return 0;
 }
 
-static int ssv6051_efuse_read_raw(struct ssv6051_dev *sdev, u8 *buf,
-				  size_t len)
+int ssv6xxx_ng_read_chip_info(struct ssv6xxx_ng_dev *d)
 {
-	u32 val;
-	int ret, i;
+	u32 word, swapped;
+	int ret;
 
-	/* Read the chip identity first: the efuse controller must be
-	 * stepped through the ID read before the section reads; skipping it left
-	 * the controller in a state where later PMU register writes hang.
+	/*
+	 * The CHIP_ID registers hold ASCII, read in reverse order and
+	 * byte-swapped per word; memcpy the (native-endian) swapped word so
+	 * no unaligned store touches the char array.
 	 */
-	ret = ssv6051_sdio_write_reg(sdev, SSV_EFUSE_ID_READ_SWITCH, 0x1);
+	ret = ssv6xxx_ng_read_reg(d, ADR_CHIP_ID_3, &word);
 	if (ret)
 		return ret;
-	ret = ssv6051_sdio_read_reg(sdev, SSV_EFUSE_ID_RAW_DATA_BASE,
-				    &sdev->cfg.chip_identity);
+	swapped = LONGSWAP(word);
+	memcpy(&d->sh.chip_id[0], &swapped, sizeof(swapped));
+	ret = ssv6xxx_ng_read_reg(d, ADR_CHIP_ID_2, &word);
 	if (ret)
 		return ret;
-	ssv_dbg(DBG_EFUSE, sdev->dev, "chip identity 0x%08x\n",
-		sdev->cfg.chip_identity);
+	swapped = LONGSWAP(word);
+	memcpy(&d->sh.chip_id[4], &swapped, sizeof(swapped));
+	ret = ssv6xxx_ng_read_reg(d, ADR_CHIP_ID_1, &word);
+	if (ret)
+		return ret;
+	swapped = LONGSWAP(word);
+	memcpy(&d->sh.chip_id[8], &swapped, sizeof(swapped));
+	ret = ssv6xxx_ng_read_reg(d, ADR_CHIP_ID_0, &word);
+	if (ret)
+		return ret;
+	swapped = LONGSWAP(word);
+	memcpy(&d->sh.chip_id[12], &swapped, sizeof(swapped));
+	d->sh.chip_id[16] = '\0';
 
-	/* Probe read of section 0 before the map loop: it triggers the controller
-	 * for the first section and doubles as the empty-efuse check
-	 * (an all-zero first dword means the efuse is empty). */
-	ret = ssv6051_sdio_write_reg(sdev, SSV_EFUSE_READ_SWITCH, 0x1);
+	ret = ssv6xxx_ng_read_chip_tag(d);
 	if (ret)
 		return ret;
-	ret = ssv6051_sdio_read_reg(sdev, SSV_EFUSE_RAW_DATA_BASE, &val);
-	if (ret)
-		return ret;
-	if (val == 0x00) {
-		ssv_dbg(DBG_EFUSE, sdev->dev, "efuse empty\n");
-		return 0;
-	}
 
-	for (i = 0; i < EFUSE_MAX_SECTION_MAP; i++) {
-		ret = ssv6051_sdio_write_reg(
-			sdev, SSV_EFUSE_READ_SWITCH + i * 4, 0x1);
-		if (ret)
-			return ret;
-		ret = ssv6051_sdio_read_reg(
-			sdev, SSV_EFUSE_RAW_DATA_BASE + i * 4, &val);
-		if (ret)
-			return ret;
-		if (i * 4 + 4 <= len)
-			memcpy(buf + i * 4, &val, 4);
-	}
+	dev_dbg(d->dev, "ssv6xxx_ng: regs map: chip id '%s', tag 0x%016llx\n",
+		d->sh.chip_id, (unsigned long long)d->sh.chip_tag);
+
 	return 0;
 }
 
-static void ssv6051_efuse_parse_map(struct ssv6051_dev *sdev, const u8 *pbuf,
-				    u8 *mac_addr)
+/*
+ * Read and decode the efuse map. The vendor first touches the access-enable
+ * register, reads the ID word (which carries the chip identity) and only then
+ * walks the section map.
+ */
+int ssv6xxx_ng_efuse_read(struct ssv6xxx_ng_dev *d)
 {
-	const u8 *rtemp8 = pbuf;
-	u8 idx = 0, shift = 0;
-	u16 value;
-	u16 pos = 0; /* running position in bits (efuse_real_content_len) */
-	size_t i;
-
-	for (i = 0; i < SSV6051_EFUSE_ITEMS; i++)
-		sdev->efuse_items[i].value = 0;
-
-	do {
-		idx = (*rtemp8 >> shift) & 0xF;
-		switch (idx) {
-		case EFUSE_R_CALIBRATION_RESULT:
-		case EFUSE_CRYSTAL_FREQUENCY_OFFSET:
-		case EFUSE_TX_POWER_INDEX_1:
-		case EFUSE_TX_POWER_INDEX_2:
-		case EFUSE_SAR_RESULT:
-			/* The mask width comes from the static layout table: the
-			 * per-device efuse_items[].byte_cnts is never populated. */
-			if (shift) {
-				rtemp8++;
-				value = (u16)(*(const u16 *)rtemp8) &
-					((1 << ssv6051_efuse_layout[idx].byte_cnts) -
-					 1);
-			} else {
-				value = (u16)(*(const u16 *)rtemp8 >> 4) &
-					((1 << ssv6051_efuse_layout[idx].byte_cnts) -
-					 1);
-			}
-			sdev->efuse_items[idx].value = value;
-			pos += (ssv6051_efuse_layout[idx].offset +
-				ssv6051_efuse_layout[idx].byte_cnts);
-			break;
-		case EFUSE_MAC:
-			if (shift) {
-				rtemp8++;
-				memcpy(mac_addr, rtemp8, ETH_ALEN);
-			} else {
-				for (i = 0; i < ETH_ALEN; i++) {
-					mac_addr[i] =
-						(u8)((*(const u16 *)rtemp8 >> 4) &
-						     0xFF);
-					rtemp8++;
-				}
-			}
-			pos += (ssv6051_efuse_layout[idx].offset +
-				ssv6051_efuse_layout[idx].byte_cnts);
-			break;
-		default:
-			idx = 0;
-			break;
-		}
-
-		shift = pos % 8;
-		rtemp8 = &pbuf[pos / 8];
-	} while (idx != 0);
-}
-
-void ssv6051_efuse_read_all_map(struct ssv6051_dev *sdev)
-{
-	u8 mac[ETH_ALEN] = { 0 };
-	u8 map[EFUSE_HWSET_MAX_SIZE / 8];
-
-	/* Zero the mapping table before the read: needed
-	 * when the efuse is empty and the read returns early. */
-	memset(map, 0, sizeof(map));
+	u8 map[SSV_EFUSE_MAP_LEN] = { };
+	struct ssv6xxx_ng_efuse efuse;
+	u16 content_len;
+	u32 id0, word;
+	u32 i;
 	int ret;
 
-	ssv_dbg(DBG_EFUSE, sdev->dev, "reading efuse map\n");
-
-	ret = ssv6051_efuse_ctrl_mode(sdev, EFUSE_CTRL_MODE_ON);
+	ret = ssv6xxx_ng_write_reg(d, SSV_EFUSE_ACCESS_ENABLE,
+				   SSV_EFUSE_ACCESS_ENABLE_VAL);
 	if (ret)
-		return;
+		return ret;
 
-	ret = ssv6051_efuse_read_raw(sdev, map, sizeof(map));
-	if (ret) {
-		dev_info(sdev->dev, "efuse map read failed (%d)\n", ret);
-		goto out;
+	ret = ssv6xxx_ng_write_reg(d, SSV_EFUSE_ID_READ_SWITCH, 0x1);
+	if (ret)
+		goto restore;
+
+	ret = ssv6xxx_ng_read_reg(d, SSV_EFUSE_ID_RAW_DATA_BASE, &id0);
+	if (ret)
+		goto restore;
+
+	d->sh.cfg.chip_identity = id0;
+
+	ret = ssv6xxx_ng_write_reg(d, SSV_EFUSE_READ_SWITCH, 0x1);
+	if (ret)
+		goto restore;
+
+	ret = ssv6xxx_ng_read_reg(d, SSV_EFUSE_RAW_DATA_BASE, &word);
+	if (ret)
+		goto restore;
+
+	if ((word & 0xff) == 0x00) {
+		/*
+		 * The vendor blank-detects on the FIRST BYTE only (a nonzero
+		 * upper byte with a zero first byte would be a programmed map
+		 * whose walk fails cleanly below, not a blank efuse).
+		 */
+		dev_dbg(d->dev, "ssv6xxx_ng: efuse: blank map\n");
+		/* Blank efuse: nothing to decode, no MAC. */
+		ret = 0;
+		goto restore;
 	}
 
-	/* Always visible: the efuse content is bring-up critical (MAC,
-	 * calibration), so it is printed unconditionally. */
-	dev_info(sdev->dev, "chip identity from efuse: 0x%08x\n",
-		 sdev->cfg.chip_identity);
-	dev_info(sdev->dev, "efuse map (%zu bytes): %*phN\n", sizeof(map),
-		 (int)sizeof(map), map);
+	for (i = 0; i < SSV_EFUSE_MAP_LEN / 4; i++) {
+		ret = ssv6xxx_ng_write_reg(d, SSV_EFUSE_READ_SWITCH + i * 4,
+					   0x1);
+		if (ret)
+			goto restore;
+		ret = ssv6xxx_ng_read_reg(d, SSV_EFUSE_RAW_DATA_BASE + i * 4,
+					  &word);
+		if (ret)
+			goto restore;
+		memcpy(&map[i * 4], &word, sizeof(word));
+	}
 
-	ssv6051_efuse_parse_map(sdev, map, mac);
+	print_hex_dump(KERN_DEBUG, "ssv6xxx_ng: efuse: ", DUMP_PREFIX_OFFSET,
+		       16, 1, map, sizeof(map), true);
 
-	/* Publish the parsed values into the device configuration. */
-	sdev->cfg.r_calibration_result =
-		(u8)sdev->efuse_items[EFUSE_R_CALIBRATION_RESULT].value;
-	sdev->cfg.sar_result =
-		(u8)sdev->efuse_items[EFUSE_SAR_RESULT].value;
-	sdev->cfg.crystal_frequency_offset =
-		(u8)sdev->efuse_items[EFUSE_CRYSTAL_FREQUENCY_OFFSET].value;
-	sdev->cfg.tx_power_index_1 =
-		(u8)sdev->efuse_items[EFUSE_TX_POWER_INDEX_1].value;
-	sdev->cfg.tx_power_index_2 =
-		(u8)sdev->efuse_items[EFUSE_TX_POWER_INDEX_2].value;
+	content_len = ssv6xxx_ng_parse_efuse(map, sizeof(map), &efuse);
+	if (content_len) {
+		d->sh.cfg.crystal_frequency_offset = efuse.crystal_freq_offset;
+		d->sh.cfg.tx_power_index_1 = efuse.tx_power_index_1;
+		d->sh.cfg.tx_power_index_2 = efuse.tx_power_index_2;
+		if (efuse.mac_valid && is_valid_ether_addr(efuse.mac))
+			memcpy(d->sh.cfg.maddr[0], efuse.mac, ETH_ALEN);
+	}
 
-	ssv_dbg(DBG_EFUSE, sdev->dev,
-		"chip identity 0x%08x\n", sdev->cfg.chip_identity);
-	ssv_dbg(DBG_EFUSE, sdev->dev,
-		"r_calibration_result 0x%02x\n", sdev->cfg.r_calibration_result);
-	ssv_dbg(DBG_EFUSE, sdev->dev, "sar_result 0x%02x\n",
-		sdev->cfg.sar_result);
-	ssv_dbg(DBG_EFUSE, sdev->dev, "crystal_frequency_offset 0x%02x\n",
-		sdev->cfg.crystal_frequency_offset);
-	ssv_dbg(DBG_EFUSE, sdev->dev, "tx_power_index_1 0x%02x\n",
-		sdev->cfg.tx_power_index_1);
-	ssv_dbg(DBG_EFUSE, sdev->dev, "tx_power_index_2 0x%02x\n",
-		sdev->cfg.tx_power_index_2);
-	ssv_dbg(DBG_EFUSE, sdev->dev, "MAC %pM\n", mac);
+	dev_dbg(d->dev,
+		"ssv6xxx_ng: efuse: identity 0x%08x r_cal 0x%02x sar 0x%02x "
+		"xtal_off 0x%02x txp1 0x%02x txp2 0x%02x mac %pM\n",
+		d->sh.cfg.chip_identity, efuse.r_calibration, efuse.sar,
+		efuse.crystal_freq_offset, efuse.tx_power_index_1,
+		efuse.tx_power_index_2, efuse.mac);
 
-	/* Use the efuse MAC when valid and not overridden. */
-	if (!sdev->cfg.ignore_efuse_mac && is_valid_ether_addr(mac)) {
-		ether_addr_copy(sdev->perm_addr, mac);
-		dev_info(sdev->dev, "using MAC address from e-fuse: %pM\n",
-			 sdev->perm_addr);
+	/* Bring the efuse block back to its idle state. */
+	ret = ssv6xxx_ng_write_reg(d, SSV_EFUSE_ACCESS_ENABLE,
+				   SSV_EFUSE_ACCESS_RESTORE);
+	return ret;
+
+restore:
+	ssv6xxx_ng_write_reg(d, SSV_EFUSE_ACCESS_ENABLE,
+			     SSV_EFUSE_ACCESS_RESTORE);
+	return ret;
+}
+
+/*
+ * MAC policy, in the order the plan fixes it: the `mac` module parameter, the
+ * efuse, then the vendor default 00:33:33:33:33:33. The secondary address is
+ * always derived with addr_increase_copy().
+ */
+int ssv6xxx_ng_efuse_select_mac(struct ssv6xxx_ng_dev *d)
+{
+	const u8 *param_mac = ssv6xxx_ng_param_mac();
+	static const u8 pseudo_mac[ETH_ALEN] = {
+		0x00, 0x33, 0x33, 0x33, 0x33, 0x33
+	};
+
+	if (param_mac && is_valid_ether_addr(param_mac)) {
+		dev_dbg(d->dev, "ssv6xxx_ng: mac: from module parameter\n");
+		memcpy(d->sh.cfg.maddr[0], param_mac, ETH_ALEN);
+	} else if (is_valid_ether_addr(d->sh.cfg.maddr[0])) {
+		dev_dbg(d->dev, "ssv6xxx_ng: mac: from efuse\n");
 	} else {
-		eth_random_addr(sdev->perm_addr);
-		dev_info(sdev->dev,
-			 "e-fuse MAC invalid or ignored, using random MAC: %pM\n",
-			 sdev->perm_addr);
+		dev_dbg(d->dev, "ssv6xxx_ng: mac: vendor default %pM\n",
+			pseudo_mac);
+		memcpy(d->sh.cfg.maddr[0], pseudo_mac, ETH_ALEN);
 	}
 
-out:
-	ssv6051_efuse_ctrl_mode(sdev, EFUSE_CTRL_MODE_OFF);
+	ssv6xxx_ng_addr_increase_copy(d->sh.cfg.maddr[1], d->sh.cfg.maddr[0]);
+
+	memcpy(d->mac, d->sh.cfg.maddr[0], ETH_ALEN);
+
+	return 0;
 }
