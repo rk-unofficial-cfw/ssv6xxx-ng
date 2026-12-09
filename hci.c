@@ -170,9 +170,12 @@ static int ssv6xxx_ng_hci_read_resource(struct ssv6xxx_ng_dev *d,
 
 		if (info2.tx_use_page > SSV6XXX_NG_PAGE_TX_THRESHOLD ||
 		    info2.tx_use_id > ssv6xxx_ng_tx_id_threshold()) {
-			dev_err(d->dev, "ssv6xxx_ng: hci: firmware reports "
-				"pages %u ids %u\n", info2.tx_use_page,
-				info2.tx_use_id);
+			/* Rate-limited: repeated once per drain round while the
+			 * firmware stays over the threshold.
+			 */
+			dev_err_ratelimited(d->dev, "ssv6xxx_ng: hci: firmware "
+					    "reports pages %u ids %u\n",
+					    info2.tx_use_page, info2.tx_use_id);
 			return -EIO;
 		}
 
@@ -195,9 +198,10 @@ static int ssv6xxx_ng_hci_read_resource(struct ssv6xxx_ng_dev *d,
 
 		if (info.tx_use_page > SSV6XXX_NG_PAGE_TX_THRESHOLD ||
 		    info.tx_use_id > ssv6xxx_ng_tx_id_threshold()) {
-			dev_err(d->dev, "ssv6xxx_ng: hci: firmware reports "
-				"pages %u ids %u\n", info.tx_use_page,
-				info.tx_use_id);
+			/* Rate-limited: as above, one per drain round. */
+			dev_err_ratelimited(d->dev, "ssv6xxx_ng: hci: firmware "
+					    "reports pages %u ids %u\n",
+					    info.tx_use_page, info.tx_use_id);
 			return -EIO;
 		}
 
@@ -286,8 +290,15 @@ static int ssv6xxx_ng_hci_xmit(struct ssv6xxx_ng_dev *d,
 
 		ret = ssv6xxx_ng_bus_write_skb(d, skb);
 		if (ret) {
-			dev_err(d->dev, "ssv6xxx_ng: hci: frame send failed "
-				"%d\n", ret);
+			/*
+			 * Rate-limited: this fires once per frame attempt, and a
+			 * bus that stops taking frames fails every attempt. The
+			 * count is not lost - bus_write() already bumped
+			 * frame_err_tx - and the stall probe below still reports
+			 * the aftermath unratelimited.
+			 */
+			dev_err_ratelimited(d->dev, "ssv6xxx_ng: hci: frame "
+					    "send failed %d\n", ret);
 			/*
 			 * Give the pages, the ID and the queue slot back: the
 			 * frame never left, so keeping them spent would starve

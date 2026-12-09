@@ -52,6 +52,12 @@ static int ssv6xxx_ng_stats_show(struct seq_file *m, void *unused)
 	seq_printf(m, "rx_work_ns %lld\n", atomic64_read(&s->rx_work_ns));
 	seq_printf(m, "rx_deliver_ns %lld\n", atomic64_read(&s->rx_deliver_ns));
 	seq_printf(m, "tx_work_ns %lld\n", atomic64_read(&s->tx_work_ns));
+	seq_printf(m, "reg_err %lld\n", atomic64_read(&s->reg_err));
+	seq_printf(m, "byte_err %lld\n", atomic64_read(&s->byte_err));
+	seq_printf(m, "sram_err %lld\n", atomic64_read(&s->sram_err));
+	seq_printf(m, "frame_err_tx %lld\n", atomic64_read(&s->frame_err_tx));
+	seq_printf(m, "frame_err_rx %lld\n", atomic64_read(&s->frame_err_rx));
+	seq_printf(m, "bus_err_streak %d\n", atomic_read(&d->bus_err_streak));
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(ssv6xxx_ng_stats);

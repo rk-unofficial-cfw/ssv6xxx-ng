@@ -523,6 +523,20 @@ struct ssv6xxx_ng_stats {
 	atomic64_t rx_deliver_ns;
 	atomic64_t tx_work_ns;
 	/* RX scatter: removed - see the verdict comment in rx.c / todo.md. */
+
+	/*
+	 * Bus error accounting, one counter per transfer class, incremented
+	 * only on the failure branches (spec.md, SDIO error policy). The
+	 * volume counters above cannot answer "how often does the bus fail",
+	 * which is the question a -EILSEQ in dmesg raises: a handful of
+	 * isolated errors is a marginal clock, a stream of them is a dead
+	 * link, and without the count the two look the same.
+	 */
+	atomic64_t reg_err;		/* register-window CMD53s failed */
+	atomic64_t byte_err;		/* Fn1/CCCR CMD52s failed */
+	atomic64_t sram_err;		/* SRAM payload writes failed */
+	atomic64_t frame_err_tx;	/* TX frame CMD53s failed */
+	atomic64_t frame_err_rx;	/* RX frame CMD53s failed */
 };
 
 struct ssv6xxx_ng_dev {
@@ -586,6 +600,16 @@ struct ssv6xxx_ng_dev {
 	struct workqueue_struct *tx_wq;
 
 	struct ssv6xxx_ng_stats stats;
+
+	/*
+	 * Consecutive bus errors, cleared by the next successful transfer of
+	 * any class. The cumulative counters above give a rate, not a streak:
+	 * escalation off a wedged link needs "N in a row", which a counter
+	 * that never resets cannot express. Atomic because the RX stage (d->rx_wq),
+	 * the TX drain (d->tx_wq) and the SDIO IRQ thread all reach the
+	 * transfer helpers; a lost increment there only delays escalation.
+	 */
+	atomic_t bus_err_streak;
 
 	/* HCI. */
 	struct mutex hci_mutex;

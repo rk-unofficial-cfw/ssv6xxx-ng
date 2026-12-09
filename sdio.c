@@ -75,8 +75,9 @@ int ssv6xxx_ng_read_reg(struct ssv6xxx_ng_dev *d, u32 addr, u32 *val)
 	ret = sdio_memcpy_toio(func, d->reg_io_port, buf, 4);
 	if (ret) {
 		sdio_release_host(func);
-		dev_err(d->dev, "reg read 0x%08x: address write failed %d\n",
-			addr, ret);
+		dev_err_ratelimited(d->dev, "reg read 0x%08x: address write "
+				    "failed %d\n", addr, ret);
+		SSV6XXX_NG_BUS_ERR(d, reg_err);
 		*val = 0xffffffff;
 		return ret;
 	}
@@ -84,14 +85,18 @@ int ssv6xxx_ng_read_reg(struct ssv6xxx_ng_dev *d, u32 addr, u32 *val)
 	ret = sdio_memcpy_fromio(func, buf, d->reg_io_port, 4);
 	sdio_release_host(func);
 	if (ret) {
-		dev_err(d->dev, "reg read 0x%08x: data read failed %d\n",
-			addr, ret);
+		dev_err_ratelimited(d->dev, "reg read 0x%08x: data read "
+				    "failed %d\n", addr, ret);
+		SSV6XXX_NG_BUS_ERR(d, reg_err);
 		*val = 0xffffffff;
 		return ret;
 	}
 
 	*val = (u32)buf[0] | ((u32)buf[1] << 8) | ((u32)buf[2] << 16) |
 	       ((u32)buf[3] << 24);
+
+	SSV6XXX_NG_BUS_OK(d);
+	dev_dbg(d->dev, "reg read 0x%08x = 0x%08x (4)\n", addr, *val);
 
 	return 0;
 }
@@ -109,10 +114,14 @@ int ssv6xxx_ng_write_reg(struct ssv6xxx_ng_dev *d, u32 addr, u32 val)
 	sdio_release_host(func);
 
 	if (ret) {
-		dev_err(d->dev, "reg write 0x%08x = 0x%08x (4) failed %d\n",
-			addr, val, ret);
+		dev_err_ratelimited(d->dev, "reg write 0x%08x = 0x%08x (8) "
+				    "failed %d\n", addr, val, ret);
+		SSV6XXX_NG_BUS_ERR(d, reg_err);
 		return ret;
 	}
+
+	SSV6XXX_NG_BUS_OK(d);
+	dev_dbg(d->dev, "reg write 0x%08x = 0x%08x (8)\n", addr, val);
 
 	return 0;
 }
@@ -153,11 +162,14 @@ int ssv6xxx_ng_write_zero_block(struct ssv6xxx_ng_dev *d, u32 addr, u32 size)
 	sdio_release_host(func);
 
 	if (ret) {
-		dev_err(d->dev, "zero block 0x%08x (%u bytes): word 0x%08x "
-			"failed %d\n", addr, size, addr + off, ret);
+		dev_err_ratelimited(d->dev, "zero block 0x%08x (%u bytes): word "
+				    "0x%08x failed %d\n", addr, size, addr + off,
+				    ret);
+		SSV6XXX_NG_BUS_ERR(d, reg_err);
 		return ret;
 	}
 
+	SSV6XXX_NG_BUS_OK(d);
 	dev_dbg(d->dev, "zero block 0x%08x (%u bytes, %u words)\n", addr, size,
 		size / 4);
 
@@ -196,6 +208,7 @@ int ssv6xxx_ng_write_sram(struct ssv6xxx_ng_dev *d, u32 addr, const u8 *data,
 	if (ret) {
 		dev_err(d->dev, "sram 0x%08x: status raise failed %d\n",
 			addr, ret);
+		SSV6XXX_NG_BUS_ERR(d, byte_err);
 		goto out;
 	}
 
@@ -205,6 +218,7 @@ int ssv6xxx_ng_write_sram(struct ssv6xxx_ng_dev *d, u32 addr, const u8 *data,
 
 		dev_err(d->dev, "sram 0x%08x: write of %u bytes failed %d\n",
 			addr, size, ret);
+		SSV6XXX_NG_BUS_ERR(d, sram_err);
 		/*
 		 * Drop REG_Fn1_STATUS before leaving: it was raised above and
 		 * the next SRAM write (firmware download retry) must not start
@@ -212,18 +226,23 @@ int ssv6xxx_ng_write_sram(struct ssv6xxx_ng_dev *d, u32 addr, const u8 *data,
 		 * what the caller has to see.
 		 */
 		sdio_writeb(func, 0, SSV6XXX_NG_REG_FN1_STATUS, &drop_err);
-		if (drop_err)
+		if (drop_err) {
 			dev_err(d->dev, "sram 0x%08x: status drop after "
 				"failure failed %d\n", addr, drop_err);
+			SSV6XXX_NG_BUS_ERR(d, byte_err);
+		}
 		goto out;
 	}
 
 	sdio_writeb(func, 0, SSV6XXX_NG_REG_FN1_STATUS, &ret);
-	if (ret)
+	if (ret) {
 		dev_err(d->dev, "sram 0x%08x: status drop failed %d\n",
 			addr, ret);
-	else
+		SSV6XXX_NG_BUS_ERR(d, byte_err);
+	} else {
+		SSV6XXX_NG_BUS_OK(d);
 		dev_dbg(d->dev, "sram write 0x%08x (%u bytes)\n", addr, size);
+	}
 
 out:
 	sdio_release_host(func);
@@ -246,9 +265,13 @@ static int ssv6xxx_ng_sdio_readb(struct ssv6xxx_ng_dev *d, u8 reg, u8 *val)
 	sdio_release_host(func);
 
 	if (ret) {
-		dev_err(d->dev, "byte read 0x%02x failed %d\n", reg, ret);
+		dev_err_ratelimited(d->dev, "byte read 0x%02x failed %d\n",
+				    reg, ret);
+		SSV6XXX_NG_BUS_ERR(d, byte_err);
 		return ret;
 	}
+
+	SSV6XXX_NG_BUS_OK(d);
 
 	if (val)
 		*val = v;
@@ -267,10 +290,13 @@ static int ssv6xxx_ng_sdio_writeb(struct ssv6xxx_ng_dev *d, u8 reg, u8 val)
 	sdio_release_host(func);
 
 	if (ret) {
-		dev_err(d->dev, "byte write 0x%02x = 0x%02x failed %d\n",
-			reg, val, ret);
+		dev_err_ratelimited(d->dev, "byte write 0x%02x = 0x%02x "
+				    "failed %d\n", reg, val, ret);
+		SSV6XXX_NG_BUS_ERR(d, byte_err);
 		return ret;
 	}
+
+	SSV6XXX_NG_BUS_OK(d);
 
 	return 0;
 }
@@ -324,11 +350,16 @@ int ssv6xxx_ng_bus_write(struct ssv6xxx_ng_dev *d, const void *buf, size_t len)
 	} while (retries < 2);
 	sdio_release_host(func);
 
-	if (ret)
-		dev_err(d->dev, "frame write of %u bytes failed %d\n",
-			(unsigned int)writesize, ret);
+	if (ret) {
+		dev_err_ratelimited(d->dev, "frame write of %u bytes failed "
+				    "%d\n", (unsigned int)writesize, ret);
+		SSV6XXX_NG_BUS_ERR(d, frame_err_tx);
+		return ret;
+	}
 
-	return ret;
+	SSV6XXX_NG_BUS_OK(d);
+
+	return 0;
 }
 
 /*
@@ -394,9 +425,11 @@ int ssv6xxx_ng_rx_peek_status(struct ssv6xxx_ng_dev *d, u8 *status, u16 *len)
 	if (ret) {
 		*status = 0;
 		*len = 0;
+		SSV6XXX_NG_BUS_ERR(d, byte_err);
 		return ret;
 	}
 
+	SSV6XXX_NG_BUS_OK(d);
 	*len = (u16)lo | ((u16)hi << 8);
 	return 0;
 }
@@ -424,11 +457,16 @@ int ssv6xxx_ng_bus_read_frame(struct ssv6xxx_ng_dev *d, void *buf,
 	ret = sdio_memcpy_fromio(func, buf, d->data_io_port, readsize);
 	sdio_release_host(func);
 
-	if (ret)
+	if (ret) {
 		dev_dbg(d->dev, "frame read of %u bytes failed %d\n",
 			readsize, ret);
+		SSV6XXX_NG_BUS_ERR(d, frame_err_rx);
+		return ret;
+	}
 
-	return ret;
+	SSV6XXX_NG_BUS_OK(d);
+
+	return 0;
 }
 
 /*
