@@ -137,6 +137,10 @@ static void test_rate_mapping(void)
 		CHECK_EQ(idx, 0, "hw 0 -> dot11 0");
 		CHECK_EQ(flags, 0, "hw 0 flags");
 
+		CHECK(ssv6xxx_ng_rate_hw_to_mac(2, &idx, &flags), "hw 2 known");
+		CHECK_EQ(idx, 2, "hw 2 -> dot11 2");
+		CHECK_EQ(flags, 0, "hw 2 long preamble, no short flag");
+
 		CHECK(ssv6xxx_ng_rate_hw_to_mac(5, &idx, &flags), "hw 5 known");
 		CHECK_EQ(idx, 2, "hw 5 -> dot11 2");
 		CHECK_EQ(flags, SSV6XXX_NG_RX_SHORT_PRE, "hw 5 short preamble");

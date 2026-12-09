@@ -2200,9 +2200,40 @@ void ssv6xxx_ng_rc_mpdu_report(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 		goto out;
 	}
 
-	dev_dbg(d->dev, "ssv6xxx_ng: ampdu: RC report wsid %u (%pM): %u/%u "
-		"acked, signal %d\n", report->wsid, priv->addr,
-		report->ampdu_ack_len, report->ampdu_len, report->ack_signal);
+	/*
+	 * The firmware's view of the last report interval - interval counters,
+	 * not a single MPDU. Measured on hardware (2026-12, `ampdu=0` uplink):
+	 * over 48 reports in 2.385 s, `ampdu_len` == `ampdu_ack_len` 24..55,
+	 * `rates[0].count` 0..8 above them, one report every ~51 ms (the 40 ms
+	 * marking throttle plus scheduling) = 1798 MPDUs, 754 frames/s, ~10
+	 * Mbit/s at the 1662 B/frame the bus counters report for the same
+	 * session. When the traffic stops the same fields collapse to the
+	 * keepalive's 1-2 frames every 10 s.
+	 *
+	 * The vendor reads them as a per-MPDU sample and cannot arbitrate:
+	 * `ssv_rc.c:774-786` takes `rates[0].count` as attempts and
+	 * `ampdu_ack_len` as acked, `ssv_ht_rc.c:563-604` does `attempts +=
+	 * count * ampdu_len` but first overwrites `report_data->ampdu_len = 1`
+	 * (ssv_ht_rc.c:561) for a MPDU report. Under that arithmetic this
+	 * capture would be 48 frames in 2.4 s, i.e. 0.27 Mbit/s - two orders
+	 * of magnitude below what the bus measured. The firmware (V7.6.0,
+	 * 2017-11-06, newer than the 12978 build the vendor targets) changed
+	 * the semantics under the vendor's PID, which is one more reason this
+	 * driver feeds minstrel_ht from its own tx status and keeps the report
+	 * as diagnostics.
+	 *
+	 * `ack_signal` stays undecoded: no consumer in the tree reads it
+	 * (`report_data->ack_signal` appears only in the struct, and the
+	 * vendor's own tx_info->status.ack_signal is the hardcoded 100 at
+	 * smac/dev.c:2139), and its bytes are no dBm under any encoding - `2c
+	 * de` constant across sessions, third byte 0x24 under load and 0x06
+	 * idle, last byte 0.
+	 */
+	dev_dbg(d->dev, "ssv6xxx_ng: ampdu: RC report wsid %u (%pM): %u MPDUs, "
+		"%u acked, %u attempts at rate %d, ack_signal 0x%08x\n",
+		report->wsid, priv->addr, report->ampdu_len,
+		report->ampdu_ack_len, report->rates[0].count,
+		report->rates[0].data_rate, (u32)report->ack_signal);
 
 out:
 	dev_kfree_skb_any(skb);

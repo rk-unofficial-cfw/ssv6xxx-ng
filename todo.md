@@ -31,7 +31,11 @@ Everything here is deliberately out of scope for the current drop (see
 * The vendor `ssv_rc.c` / `ssv_ht_rc.c` PID controllers are not ported:
   * `SOC_EVT_RC_MPDU_REPORT` is logged only: the frame was already completed
     on its SDIO write (vendor parity), and the earlier attempt to complete
-    the parked frame from the event crashed;
+    the parked frame from the event crashed. It also carries **interval
+    counters**, not a per-MPDU sample (measured 2026-12, spec.md §5.7): 24-55
+    MPDUs per report, one report per ~51 ms. So it cannot say whether the
+    marked frame was acked, and the "complete the marked frame from the
+    report" shape below needs the interval split per rate first;
   * `SOC_EVT_RC_AMPDU_REPORT` is only logged: the BA path already reported the
     per-MPDU outcomes as `IEEE80211_TX_STAT_AMPDU`;
   * `rc_params[]` is filled, but only as the fixed vendor 3/2/2 ladder with the

@@ -152,10 +152,15 @@ bool ssv6xxx_ng_rate_hw_to_mac(unsigned int fw_idx, u8 *rate_idx, u32 *flags)
 	if (!rate_idx || !flags)
 		return false;
 
+	/*
+	 * Entries 0..3 are the long-preamble CCK rates and carry no
+	 * short-preamble flag: the vendor table sets RC_FLAG_SHORT_PREAMBLE
+	 * on the duplicate entries 4..6 only (`ssv_11bgn_rate_table[]`,
+	 * smac/ssv_rc.c), and ssv6xxx_rc_mac8011_rate_idx() reports exactly
+	 * that.
+	 */
 	if (fw_idx <= SSV6XXX_NG_RATE_CCK_LAST) {
 		idx = (u8)fw_idx;
-		if (idx >= 1)
-			f |= SSV6XXX_NG_RX_SHORT_PRE;
 	} else if (fw_idx >= SSV6XXX_NG_RATE_SHORTPRE_FIRST &&
 		   fw_idx <= SSV6XXX_NG_RATE_SHORTPRE_LAST) {
 		idx = (u8)(fw_idx - 3);			/* 4..6 -> 1..3 */

@@ -442,7 +442,11 @@ its own rate-control algorithm. This driver uses `minstrel_ht`, so
 
 RX maps back with `ssv6xxx_ng_rate_hw_to_mac()` (firmware index →
 `rate_idx` + `RX_ENC_HT`/`SHORT_GI`/`SHORTPRE`), with a safe CCK 1 Mbps
-fallback for out-of-range indices.
+fallback for out-of-range indices. Vendor parity: `SHORTPRE` is reported for
+the duplicate entries 4–6 only — entries 0–3 are the long-preamble CCK rates
+and carry no short-preamble flag (`RC_FLAG_SHORT_PREAMBLE` is set on 4–6
+alone in `ssv_11bgn_rate_table[]`, which is what
+`ssv6xxx_rc_mac8011_rate_idx()` reports).
 
 **Control rate.** The rate the ACK/RTS/CTS go out at is the vendor's
 `ctrl_rate_idx` column of `ssv_11bgn_rate_table[]` (`smac/ssv_rc.c`), looked
@@ -513,7 +517,9 @@ wait behind every delivery.
 * **stage 2 — `rx_deliver_work`** dequeues `d->rx_pending` and dispatches by
   descriptor type:
 
-* `HOST_EVENT`:
+* `HOST_EVENT`: every event is logged first, whatever its id, with the symbolic
+  name from `regs/ssv6200_common.h`, the firmware sequence number and the
+  length (`rx: host event N (NAME) seq S len L`); then dispatched:
   `SOC_EVT_WATCHDOG_TRIGGER` is recognised and ignored (`rx.c`);
   `SOC_EVT_RESET_HOST` calls `ieee80211_restart_hw()`; `SOC_EVT_NO_BA` goes to
   the A-MPDU no-BA handler, `SOC_EVT_RC_MPDU_REPORT` is logged only (§5.7 —
@@ -1019,8 +1025,47 @@ vendor gate at smac/dev.c:2194, `ieee80211_is_data(_qos)`).
 The marked frame is **completed on its SDIO write like any other single** —
 the vendor does exactly that (`_process_tx_done()`, smac/dev.c:2116) and
 feeds the report only to its RC PID (ssv_rc.c, never ported). `rc_mpdu_report()`
-therefore only logs the firmware's view of the last marked MPDU
-(`RC report wsid N ... acked, signal S`).
+therefore only logs the firmware's interval counters
+(`ampdu: RC report wsid N (mac): M MPDUs, A acked, T attempts at rate R,
+ack_signal 0x…`).
+
+**The report carries interval counters, not a single MPDU (measured 2026-12).**
+Each event is 23 bytes — the 8-byte `cfg_host_event` header plus the 15-byte
+packed report — and decodes as: `wsid`; `rates[0] = {hw rate index,
+transmissions}`; `rates[1] = {-1, 0}` and `rates[2] = {0, 0x80}` as unused
+sentinels; `ampdu_len` = MPDUs in the interval; `ampdu_ack_len` = those acked;
+`ack_signal` undecoded. Over 48 reports in 2.385 s of `ampdu=0` uplink on one
+station:
+
+| field | value |
+|---|---|
+| `rates[0].data_rate` | 30 = MCS7 SGI, constant (the rate the interval used) |
+| `ampdu_len` = `ampdu_ack_len` | 24…55 per report (all acked), mean 37.5 |
+| `rates[0].count` | 0…8 above `ampdu_len` → the retransmissions, 8% of transmissions |
+| totals | 1798 MPDUs, 754 frames/s, ~10 Mbit/s at the 1662 B/frame the bus counters give for the same session |
+| cadence | one report every ~51 ms (min 22, max 77) = the 40 ms marking throttle plus scheduling |
+| traffic stops | the same fields collapse to the keepalive's 1–2 frames every 10 s, and the fourth tail byte switches `0x24` → `0x06` with the load |
+
+The vendor reads the same bytes as a per-MPDU sample and cannot arbitrate:
+`ssv_rc.c:774-786` takes `rates[0].count` as attempts and `ampdu_ack_len` as
+acked, `ssv_ht_rc.c:563-604` does `attempts += count * ampdu_len` — but first
+**overwrites `report_data->ampdu_len = 1`** for a MPDU report
+(`ssv_ht_rc.c:561`), i.e. it assumes one MPDU per event. Under that arithmetic
+this capture would be 48 frames in 2.4 s, i.e. 0.27 Mbit/s, two orders of
+magnitude below what the bus measured for the same period. Neither consumer
+reads `ack_signal`, and the vendor's own `tx_info->status.ack_signal` is the
+hardcoded 100 (`smac/dev.c:2139`), so nothing arbitrates that field either: it
+is not a dBm under any encoding, and its bytes are constant or load-dependent
+(§ above). The firmware is V7.6.0 (2017-11-06), newer than the 12978 build the
+vendor targets: the semantics changed under the vendor's PID.
+
+Consequence for this driver: the report stays diagnostic-only and cannot become
+the "honest per-single feedback" sketched in todo.md without splitting the
+interval per rate first — it does not identify the marked MPDU's outcome.
+minstrel_ht keeps being fed from the driver's own tx status (BA walk for
+aggregates, `tried_rates` for no-BA, completion on the SDIO write for singles).
+By its `h_event == 2` the event also proves the `SOC_EVT_*` enumeration is not
+shifted (§5.5).
 
 An earlier revision parked the marked frame on the station's report FIFO and
 completed it from `SOC_EVT_RC_MPDU_REPORT` (or a 20 ms fallback). That made
@@ -1555,7 +1600,8 @@ ordered-workqueue two-stage RX refactor):
 | `ampdu: tid N flushed M MPDUs as singles` | the contiguous-SSN or legacy-rate fallback; the window is empty afterwards. |
 | `ampdu: tid N out of range` | a data frame whose QoS control field carries a TID of 8..15 (mac80211 masks it for frames it builds itself, an injected frame keeps it). The frame takes the single-MPDU path: the per-TID state has 8 entries and indexing it with 8..15 would run past `ampdu_tid[]`. |
 | `ampdu: ADR_BA_CTRL = 0xb (TA <mac> tid N ssn N)` | RX BA session programmed (`RX_START`). |
-| `ampdu: RC report wsid N (mac): K/M acked, signal S` | the firmware answered `SOC_EVT_RC_MPDU_REPORT` for the single data MPDU marked `tx_report` (at most one per station per 40 ms, §5.7). **Diagnostic only**: the frame was already completed on its SDIO write; the line shows what the firmware actually did. |
+| `ampdu: RC report wsid N (mac): M MPDUs, A acked, T attempts at rate R, ack_signal 0x…` | the firmware answered `SOC_EVT_RC_MPDU_REPORT` (at most one per station per 40 ms, §5.7) with its counters for the **interval** since the previous report: `M` MPDUs, `A` acked, `T` transmissions at firmware rate `R` (measured 2026-12: 24–55 MPDUs, `M == A`, `T` 0–8 above `M`, one report per ~51 ms). **Diagnostic only**: the frame was already completed on its SDIO write. `ack_signal` is printed raw because it decodes to nothing. The event id also proves the `SOC_EVT_*` enumeration is not shifted (`host event 2`). |
+| `rx: host event N (NAME) seq S len L` | one line per firmware `HOST_EVENT`, before any dispatch: `N` is `evt->h_event`, `NAME` its symbol from `regs/ssv6200_common.h` (`unknown` when no branch handles it), `S` the firmware's event sequence number, `L` the event length. **The only way to learn which events this firmware sends at all** — in particular whether any of the unhandled enumeration values (`GET_REG_RESP`, `LOG`, `USER_END`, and `NOA`/`CMD_RESP`/`SCAN_RESULT`/`DEAUTH` in a build that defines them) ever appears. Events are sparse, so turning the module's dynamic debug on does not flood the ring. |
 | `sdio: INT_MASK reads back 0xNN, wrote 0xNN (INT_RX masked in the register): re-programming it` | the RX gap check found the card's Fn1 interrupt mask reprogrammed behind the driver (§5.5, `mask_lost`): the cached write would have been skipped forever, so this is both the diagnosis and the repair. The `INT_RX` state in the register distinguishes a mask reset (`masked`) from a reset that happened to keep RX (`enabled`). |
 | `hci: TX stalled NNNNms (probe K/10): pages U/U ids U/U txq0..3 U/U/U/U txq4 U (id threshold U)` | the stall probe sampled a drain that has made no progress for ~1 s with frames still queued (§5.3). `pages`/`ids` are the firmware's own use counters from `ADR_TX_ID_ALL_INFO`/`_INFO2` and `txqN` the room it reports per queue. **Rising `pages` across samples = page leak (firmware never released them); constant `pages` with `ids` at the threshold = ID leak; both frozen with the backlog growing = the firmware stopped draining altogether.** |
 | `hci: backlog A/B/C/D/E frames, hci_start N` | the per-hardware-queue backlog at the same sample; a queue with a backlog and 0 written frames is where the drain is stuck. |

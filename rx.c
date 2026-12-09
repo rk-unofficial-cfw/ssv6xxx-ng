@@ -94,6 +94,53 @@ struct ssv6xxx_ng_sta *ssv6xxx_ng_find_sta(struct ssv6xxx_ng_dev *d,
 /* HOST_EVENT frames                                                        */
 /* ------------------------------------------------------------------------ */
 
+/*
+ * Name of every ssv6xxx_soc_event value this enumeration build defines, so a
+ * run of `module ssv6xxx_ng +p` shows which events the firmware actually
+ * sends. The two shapes follow regs/ssv6200_common.h, where USE_CMD_RESP
+ * shifts the first entries.
+ */
+static const char *ssv6xxx_ng_host_event_name(u32 event)
+{
+	switch (event) {
+#ifdef USE_CMD_RESP
+	case SOC_EVT_CMD_RESP:
+		return "CMD_RESP";
+	case SOC_EVT_SCAN_RESULT:
+		return "SCAN_RESULT";
+	case SOC_EVT_DEAUTH:
+		return "DEAUTH";
+#else
+	case SOC_EVT_GET_REG_RESP:
+		return "GET_REG_RESP";
+#endif
+	case SOC_EVT_NO_BA:
+		return "NO_BA";
+	case SOC_EVT_RC_MPDU_REPORT:
+		return "RC_MPDU_REPORT";
+	case SOC_EVT_RC_AMPDU_REPORT:
+		return "RC_AMPDU_REPORT";
+	case SOC_EVT_LOG:
+		return "LOG";
+#ifdef CONFIG_P2P_NOA
+	case SOC_EVT_NOA:
+		return "NOA";
+#endif
+	case SOC_EVT_USER_END:
+		return "USER_END";
+	case SOC_EVT_SDIO_TEST_COMMAND:
+		return "SDIO_TEST_COMMAND";
+	case SOC_EVT_RESET_HOST:
+		return "RESET_HOST";
+	case SOC_EVT_SDIO_TXTPUT_RESULT:
+		return "SDIO_TXTPUT_RESULT";
+	case SOC_EVT_WATCHDOG_TRIGGER:
+		return "WATCHDOG_TRIGGER";
+	default:
+		return "unknown";
+	}
+}
+
 void ssv6xxx_ng_rx_event(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 {
 	struct cfg_host_event *evt = (struct cfg_host_event *)skb->data;
@@ -106,6 +153,17 @@ void ssv6xxx_ng_rx_event(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 		return;
 	}
 
+	/*
+	 * One line per event, whatever it is: the only way to find out which
+	 * events this firmware sends at all, including the ones no branch
+	 * below handles (they land in `default` and report "unknown"). Events
+	 * are sparse - keepalives, NO_BA, the two RC reports - so this does
+	 * not flood the ring even with the module's dynamic debug on.
+	 */
+	dev_dbg(d->dev, "ssv6xxx_ng: rx: host event %u (%s) seq %u len %u\n",
+		evt->h_event, ssv6xxx_ng_host_event_name(evt->h_event),
+		evt->evt_seq_no, skb->len);
+
 	switch (evt->h_event) {
 	case SOC_EVT_WATCHDOG_TRIGGER:
 		/*
@@ -113,7 +171,6 @@ void ssv6xxx_ng_rx_event(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 		 * todo.md): this firmware does not answer HOST_CMD_WATCHDOG_START,
 		 * so nothing would ever consume the flag.
 		 */
-		dev_dbg(d->dev, "ssv6xxx_ng: rx: watchdog tick\n");
 		dev_kfree_skb_any(skb);
 		break;
 	case SOC_EVT_RESET_HOST:
@@ -136,18 +193,14 @@ void ssv6xxx_ng_rx_event(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 		 * feeds its own PID controller with this event, which is not
 		 * ported (see todo.md).
 		 */
-		dev_dbg(d->dev, "ssv6xxx_ng: rx: RC AMPDU report ignored\n");
 		dev_kfree_skb_any(skb);
 		break;
 	case SOC_EVT_SDIO_TXTPUT_RESULT:
 	case SOC_EVT_SDIO_TEST_COMMAND:
-		dev_dbg(d->dev, "ssv6xxx_ng: rx: event %u ignored\n",
-			evt->h_event);
 		dev_kfree_skb_any(skb);
 		break;
 	default:
-		dev_dbg(d->dev, "ssv6xxx_ng: rx: unknown event %u\n",
-			evt->h_event);
+		/* Logged above as "unknown": no branch handles it. */
 		dev_kfree_skb_any(skb);
 		break;
 	}
