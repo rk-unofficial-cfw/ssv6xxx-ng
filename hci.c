@@ -22,7 +22,7 @@
 #include <linux/skbuff.h>
 
 #include "ssv6xxx_ng.h"
-#include "stats.h"
+#include "debugfs.h"
 #include "hci.h"
 
 /* ------------------------------------------------------------------------ */

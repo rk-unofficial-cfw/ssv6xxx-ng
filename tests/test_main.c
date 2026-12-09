@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * ssv6xxx-ng - userspace unit tests for util.c
+ * ssv6xxx-ng - userspace unit tests for util.c and rate.c
  *
  *   ./test_util              pure arithmetic checks
  *   ./test_util -f IMAGE     additionally check the real firmware image
@@ -19,6 +19,7 @@
 #include <stddef.h>
 
 #include "util.h"
+#include "rate.h"
 #include "local_defs.h"
 
 static int failures;
@@ -771,6 +772,78 @@ static void test_sec_layout(void)
 	CHECK_EQ(word0, 0x00000001, "sta_key word0 pair nibble");
 }
 
+/*
+ * The hardware-decryption RX diagnostic (spec.md §5.8) classifies the payload
+ * of a frame the driver reports as decrypted: only the SNAP signature proves
+ * the engine stripped the IV/MIC, an A-MSDU cannot be checked this way, and a
+ * frame that still carries its CCMP header must not be called SNAP. The CCMP
+ * header starts with the PN, i.e. a small counter, so the three bytes cannot
+ * collide with aa aa 03 in practice - the vectors below pin that down.
+ */
+static void test_sec_payload_kind(void)
+{
+	static const u8 snap[] = { 0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00, 0x08, 0x00 };
+	/* CCMP header of a first frame: PN = 0, keyid 0 with the ExtIV bit. */
+	static const u8 ccmp[] = { 0x00, 0x00, 0x00, 0x01, 0x00, 0x10, 0x00, 0x00 };
+	/* A-MSDU subframe header: DA, SA, length. */
+	static const u8 amsdu[] = { 0x70, 0xf8, 0x2b, 0x43, 0x99, 0x81 };
+
+	CHECK_EQ(ssv6xxx_ng_sec_payload_kind(NULL, 0, false),
+		 SSV6XXX_NG_SEC_PAYLOAD_SHORT, "no payload");
+	CHECK_EQ(ssv6xxx_ng_sec_payload_kind(snap, 2, false),
+		 SSV6XXX_NG_SEC_PAYLOAD_SHORT, "two bytes");
+	CHECK_EQ(ssv6xxx_ng_sec_payload_kind(snap, sizeof(snap), false),
+		 SSV6XXX_NG_SEC_PAYLOAD_SNAP, "llc/snap");
+	CHECK_EQ(ssv6xxx_ng_sec_payload_kind(ccmp, sizeof(ccmp), false),
+		 SSV6XXX_NG_SEC_PAYLOAD_OPAQUE, "ccmp header");
+	CHECK_EQ(ssv6xxx_ng_sec_payload_kind(amsdu, sizeof(amsdu), false),
+		 SSV6XXX_NG_SEC_PAYLOAD_OPAQUE, "amsdu without the flag");
+	CHECK_EQ(ssv6xxx_ng_sec_payload_kind(amsdu, sizeof(amsdu), true),
+		 SSV6XXX_NG_SEC_PAYLOAD_AMSDU, "amsdu with the flag");
+	/* The A-MSDU flag must not turn a too-short payload into a verdict. */
+	CHECK_EQ(ssv6xxx_ng_sec_payload_kind(amsdu, 2, true),
+		 SSV6XXX_NG_SEC_PAYLOAD_SHORT, "amsdu but short");
+}
+
+/*
+ * The descriptor's per-frame claim about the security engine (spec.md §5.8).
+ * Golden values are the two signatures measured on RK322x hardware in 2026-12:
+ * decrypted frames carry the station's WSID with RxResult 0x2a, untouched ones
+ * wsid 15 with RxResult 0x3a. Neither field alone may be trusted, so both
+ * half-signals have to come out false.
+ */
+static void test_rx_desc_decrypted(void)
+{
+	struct ssv6200_rx_desc desc;
+
+	memset(&desc, 0, sizeof(desc));
+
+	desc.wsid = 0;
+	desc.RxResult = 0x2a;
+	CHECK(ssv6xxx_ng_rx_desc_decrypted(&desc), "decrypted signature");
+
+	desc.wsid = SSV6XXX_NG_RX_WSID_NONE;
+	desc.RxResult = 0x3a;
+	CHECK(!ssv6xxx_ng_rx_desc_decrypted(&desc), "untouched signature");
+
+	/* Bit 4 alone: unbound to a WSID, but the crypto status says nothing. */
+	desc.wsid = SSV6XXX_NG_RX_WSID_NONE;
+	desc.RxResult = 0x2a;
+	CHECK(!ssv6xxx_ng_rx_desc_decrypted(&desc), "no wsid, clean RxResult");
+
+	/* RxResult bit 4 alone: bound to a WSID, engine did not run. */
+	desc.wsid = 1;
+	desc.RxResult = 0x3a;
+	CHECK(!ssv6xxx_ng_rx_desc_decrypted(&desc), "wsid, crypto bit set");
+
+	/* Other RxResult bits are not ours to interpret: they must not gate. */
+	desc.wsid = 0;
+	desc.RxResult = 0x2b;
+	CHECK(ssv6xxx_ng_rx_desc_decrypted(&desc), "unrelated RxResult bit");
+
+	CHECK(!ssv6xxx_ng_rx_desc_decrypted(NULL), "null descriptor");
+}
+
 int main(int argc, char **argv)
 {
 	const char *fw = NULL;
@@ -789,6 +862,8 @@ int main(int argc, char **argv)
 	test_efuse();
 	test_layout();
 	test_sec_layout();
+	test_sec_payload_kind();
+	test_rx_desc_decrypted();
 	test_ampdu_delimiter_crc();
 	test_ampdu_ssn_bit_idx();
 	test_ampdu_sn_diff();

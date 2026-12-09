@@ -239,7 +239,7 @@ Not done, and why:
 
 * **Remaining `atomic64` counters** (`cmd52`, `cmd53_*`, bytes): one update per
   bus access, nothing to batch; a full per-CPU conversion would touch every call
-  site and `stats.c` for ~1 µs per frame against a bus that needs ~300 µs for
+  site and `debugfs.c` for ~1 µs per frame against a bus that needs ~300 µs for
   the same frame.
 * **`firmware.c` `msleep(50)` × 2 and `init.c`'s INIT_CALI `msleep(50)`**: they
   can become polls on `ADR_TX_SEG` / a completion signalled by the SOC event,
@@ -316,6 +316,110 @@ if a board actually needs it:
 | `fw_wsid_watch_list` | not ported |
 
 ## Open hardware questions
+
+* Hardware decryption (spec.md §5.8) loses **all** protected RX on one AP while
+  it works on another (2026-12, RK322x, same module and board; `hw_decrypt=0`
+  works on both). The marking used to rest on the driver's own bookkeeping
+  (`has_hw_decrypt`) while mac80211, on `RX_FLAG_DECRYPTED`, skips both its
+  decryption and its drop accounting; it is now gated on the RX descriptor's
+  per-frame signal (`wsid 15` + `RxResult 0x3a` = engine did not run, `wsid 0` +
+  `0x2a` = decrypted, `ssv6xxx_ng_rx_desc_decrypted()`), so a frame the engine
+  skipped goes to software crypto instead of reaching the stack as ciphertext.
+  **That gate is a stopgap, not the fix**: the engine can decrypt all of this on
+  paper, so a gated frame is a bug to chase, not a statistic. Ruled out along
+  the way: TKIP (the link is HT, and mac80211 refuses HT when TKIP/WEP is in the
+  pairwise list, `net/mac80211/mlme.c:6553`), the key-table layout (CCMP works on
+  the other AP) and `addr2` ≠ BSSID (mac80211 cannot software-decrypt those
+  either, so they cannot explain a network that works with `hw_decrypt=0`).
+  Validation plan below.
+* Hardware decryption, defects found while reviewing that (the `!sta` drop and
+  the broadcast-only group test are fixed with the gate): the VIF crypto shadow
+  (`has_hw_decrypt`, `group_cipher`, `group_key_idx`, `is_security_valid`)
+  survives a restart while `init_mac()` wipes the key SRAM and the per-station
+  flags are cleared; mac80211 never reinstalls the keys after a restart because
+  `set_key` returns `-EOPNOTSUPP` (so they are never `UPLOADED_TO_HARDWARE`) —
+  the pair key needs the same shadow treatment the group key already has,
+  re-written in `->start`; one `group_key_idx` cannot represent two live GTKs
+  during a rekey; TKIP is offloaded although the vendor never ships it in
+  hardware (`use_wpa2_only = 1` in every platform cfg) and nobody has validated
+  it.
+
+### Hardware decryption: validation plan
+
+**Target.** Every frame the security engine *can* decrypt must be decrypted by
+it: `rx_hw_dec_gated == 0` for frames whose `addr2` is the associated station,
+on every network below, and `rx_hw_dec_opaque == 0` always. The descriptor gate
+(2026-12) turns an engine miss from silent corruption into slow-but-correct
+software crypto; "it works because mac80211 decrypted it" is not an acceptable
+end state while the hardware has selectors for CCMP, TKIP, WEP40/104 and SMS4
+(`ADR_SCRT_SET`).
+
+The exception is inherent, not a defect: the MAC binds a received frame to a
+hardware WSID by its **transmitter address**, and only two WSIDs exist, both
+the AP's. Group traffic relayed by a third party (SSDP, ARP from another host,
+IP multicast forwarded by the AP with the original `addr2`) can therefore never
+be decrypted by the engine and always goes to software crypto, where mac80211
+finds the GTK through the link even with `rx->sta == NULL`. Measured 2026-12 on
+a mixed-mode AP (PTK=CCMP, GTK=TKIP): every gated frame had a foreign `addr2`,
+and the AP's own group frames were decrypted. So `rx_hw_dec_gated` is read as
+"frames of foreign transmitters gated" plus "AP frames gated" — only the second
+is a bug, and the `sec: rx gated` line carries `addr2` to tell them apart.
+
+**Collect, per network.** Record the `.ko` md5 (`./build.sh module` prints it),
+otherwise the numbers are not comparable.
+
+```sh
+echo 'module ssv6xxx_ng +p' > /proc/dynamic_debug/control; dmesg -C
+# associate, then:
+ping -c 20 -s 1200 <gw>; iperf3 -R -c <srv> -t 20; ping -b -c 3 255.255.255.255
+grep -E 'rx_(frames|hw_dec|prot_sw|no_sta)' \
+     /sys/kernel/debug/ieee80211/phy*/ssv6xxx_ng/stats
+dmesg | grep -E 'sec: (rx|pairwise|group|WSID)'
+```
+
+**One variable per network.**
+
+| # | AP / configuration | What it decides |
+|---|---|---|
+| 1 | WPA2-CCMP, 11n — the known-good link | baseline: gated must be 0 for unicast. A gated frame here means the gate is too strict, not that the engine failed |
+| 2 | WPA/WPA2 mixed (pairwise CCMP, group TKIP) — **done 2026-12** | the engine decrypted the TKIP GTK frames (`rx_hw_dec_group_snap` 12), ping 0 % loss, `gated_sta` 0, `opaque` 0. `ME_TKIP` works for the group key; the vendor's `use_wpa2_only = 1` is a configuration choice, not a hardware limit |
+| 3 | WPA-TKIP only | the `ME_TKIP` path end to end. TKIP forces legacy (`mlme.c:6553`), so no A-MPDU confounder |
+| 4 | WEP40 and WEP104 | not offloaded today (`prepare_key()` rejects them): does the engine do it at all, i.e. is porting it worth anything? |
+| 5 | AP reached through an extender/repeater or WDS/4-address | `addr2` ≠ BSSID: expected `no_sta`/`gated` 0. This test exists to kill the hypothesis, not to find a fix |
+| 6 | GTK rekey on, short interval | one `group_key_idx` slot: do group frames gate after the rekey? |
+| 7 | the AP where `hw_decrypt=1` loses protected RX | the case to close |
+| 8 | same SSID on 2.4 + 5 GHz (band steering) | whether a per-band BSSID/MAC difference reaches the WSID binding |
+
+**Reading the counters.**
+`rx_hw_dec_gated_sta` > 0 → the engine skipped a frame the station sent: that is
+the bug (the `_other` half is the inherent third-party class). `rx_hw_dec_gated`
+high with `rx_hw_dec` ≈ 0 → the engine never runs on that link
+and the WSID / `SEC_HW` programming is the suspect; the `sec: rx gated` lines
+carry `addr2`, so BSSID there means the driver's own WSID table is the problem.
+`rx_hw_dec_opaque > 0` → a frame was marked decrypted *and* still carries its
+IV/MIC: the descriptor signal is not sufficient, escalate. `rx_prot_sw` ≈ 0 with
+`gated` > 0 → the key bookkeeping believes the offload is armed everywhere, so
+the miss is hardware/firmware side.
+
+**Local reproductions, no second AP needed.**
+* Read `ADR_WSID0/1` back after association and after every `->start`, logged
+  next to `d->bssid` (two `read_reg` calls in the `sec:` phase): does the MAC
+  hold the station address when the first protected frame arrives?
+* Zero `ADR_WSID0` on purpose after association (temporary knob) and compare the
+  signature: if it becomes `wsid 15` / `RxResult 0x3a` with everything gated,
+  "no WSID entry" reproduces the failing network and the fix belongs in the
+  programming path (`sta_add`, `->start`, restart re-program).
+* Force a restart (firmware reload / `SOC_EVT_RESET_HOST`) and watch `gated`:
+  jumping to 100 % is `init_mac()` zeroing `ADR_WSID0` without a re-program.
+* `ampdu=0` plus a burst: a deaggregated MPDU descriptor may not carry the WSID
+  — compare gated per frame type.
+
+**Code follow-ups once the cause is known.** Keep the descriptor check as an
+invariant and delete the software fallback on the decrypted path, or fix the
+WSID programming so `rx_hw_dec_gated` is structurally 0; add `hw_decrypt_tkip`
+(default off, vendor parity) until test 3 passes, so an unvalidated cipher is
+not exercised by default; port WEP only if test 4 shows the engine does it and
+somebody needs it.
 
 * Why the firmware stops asserting DAT1 for staged RX frames after
   association until the host rings the `REG_INT_TRIGGER` doorbell (measured

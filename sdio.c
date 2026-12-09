@@ -36,7 +36,7 @@
 #include <linux/firmware.h>
 
 #include "ssv6xxx_ng.h"
-#include "stats.h"
+#include "debugfs.h"
 #include "ops.h"
 #include "phy_tables.h"
 #include "efuse.h"
@@ -299,16 +299,6 @@ static int ssv6xxx_ng_sdio_writeb(struct ssv6xxx_ng_dev *d, u8 reg, u8 val)
 	SSV6XXX_NG_BUS_OK(d);
 
 	return 0;
-}
-
-int ssv6xxx_ng_readb(struct ssv6xxx_ng_dev *d, u8 reg, u8 *val)
-{
-	return ssv6xxx_ng_sdio_readb(d, reg, val);
-}
-
-int ssv6xxx_ng_writeb(struct ssv6xxx_ng_dev *d, u8 reg, u8 val)
-{
-	return ssv6xxx_ng_sdio_writeb(d, reg, val);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -978,13 +968,13 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 		goto err_disable;
 
 	/* Output timing and Fn1 status, exactly as the vendor sets them. */
-	ret = ssv6xxx_ng_writeb(d, SSV6XXX_NG_REG_OUTPUT_TIMING,
-				SSV6XXX_NG_DEF_OUTPUT_TIMING);
+	ret = ssv6xxx_ng_sdio_writeb(d, SSV6XXX_NG_REG_OUTPUT_TIMING,
+				     SSV6XXX_NG_DEF_OUTPUT_TIMING);
 	if (ret)
 		dev_warn(d->dev, "ssv6xxx_ng: sdio init: output timing "
 			 "write failed %d\n", ret);
 
-	ret = ssv6xxx_ng_writeb(d, SSV6XXX_NG_REG_FN1_STATUS, 0);
+	ret = ssv6xxx_ng_sdio_writeb(d, SSV6XXX_NG_REG_FN1_STATUS, 0);
 	if (ret)
 		dev_warn(d->dev, "ssv6xxx_ng: sdio init: Fn1 status clear "
 			 "failed %d\n", ret);

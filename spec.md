@@ -17,11 +17,11 @@ control by mac80211 `minstrel_ht`.
 | Item | Value |
 |---|---|
 | Module | `ssv6xxx-ng.ko`, kbuild via `ssv6xxx-ng/Makefile` |
-| Objects | `main sdio hci firmware init efuse tx rx ampdu sec util ssv6051q_p1 ssv6051q_p2 ssv6051z ssv6051p phy_tables` |
-| Headers | `util.h` (pure), `ssv6xxx_ng.h` (core), `local_defs.h` (vendor `ssv_cfg.h`/`drv_comm.h` equivalents), `ops.h`, `phy_tables.h`, `{sdio,hci,firmware,init,efuse,tx,rx,ampdu,sec}.h` |
+| Objects | `main sdio hci firmware init efuse tx rx ampdu sec util rate ssv6051q_p1 ssv6051q_p2 ssv6051z ssv6051p phy_tables` |
+| Headers | `util.h` (pure: vendor constants, firmware/efuse/A-MPDU arithmetic), `rate.h` (pure: rate index spaces, rate mapping, header length, frame timing), `ssv6xxx_ng.h` (core), `local_defs.h` (vendor `ssv_cfg.h`/`drv_comm.h` equivalents), `ops.h`, `phy_tables.h`, `{sdio,hci,firmware,init,efuse,tx,rx,ampdu,sec}.h` |
 | Vendor headers | `regs/ssv6200_reg.h`, `regs/ssv6200_aux.h`, `regs/ssv6200_common.h`, `regs/ssv6200_configuration.h`, `regs/cabrio.h` — copies of `reference/ssv6xxx/include/`, with two additive local changes (see §7) |
 | No `.cfg`/`genconf.sh` | every runtime knob is a module parameter (§3) |
-| Tests | `ssv6xxx-ng/Makefile.test` → `tests/test_util` (host gcc, `util.c` only) |
+| Tests | `ssv6xxx-ng/Makefile.test` → `tests/test_util` (host gcc, `util.c` + `rate.c`) |
 | Post-build gate | `ssv6xxx-ng/check_writable.sh` (run by `./build.sh check`) |
 
 `CONFIG_SSV_CABRIO_E` is pinned to 1 in `util.h` before the vendor headers are
@@ -41,7 +41,7 @@ Every step names the function and file that implements it.
 | 3 | Card quirks `MMC_QUIRK_LENIENT_FN0 \| MMC_QUIRK_BLKSZ_FOR_BYTE_MODE`; then, **only with `CONFIG_PM`** (as the vendor probe, `hwif/sdio/sdio.c:1312`), one PMU wakeup pulse on `REG_PMU_WAKEUP` (0x01, 10 ms, 0x00) before the function is enabled. A failure is only a warning | `ssv6xxx_ng_probe()`, `ssv6xxx_ng_sdio_pmu_wakeup()` |
 | 4 | `sdio_enable_func()`, `sdio_set_block_size(128)` | `ssv6xxx_ng_probe()` |
 | 5 | Read the data/register I/O windows from FBR 0x00–0x02 / 0x70–0x72 | `ssv6xxx_ng_read_ports()` |
-| 6 | Output timing = 3, Fn1 status cleared. No `REG_INT_MASK` write: the vendor writes raw 0xff (all sources masked) at this point, but nothing can assert before ->start (chip in reset during the download, `sdio_claim_irq()` only in `hci_start()`, which programs the real mask right after the claim); writing the enabled mask 0xff through the ng wrapper would instead clear the register (1 = masked) and enable every source — the opposite of the vendor's intent | `ssv6xxx_ng_probe()` → `ssv6xxx_ng_writeb()` |
+| 6 | Output timing = 3, Fn1 status cleared. No `REG_INT_MASK` write: the vendor writes raw 0xff (all sources masked) at this point, but nothing can assert before ->start (chip in reset during the download, `sdio_claim_irq()` only in `hci_start()`, which programs the real mask right after the claim); writing the enabled mask 0xff through the ng wrapper would instead clear the register (1 = masked) and enable every source — the opposite of the vendor's intent | `ssv6xxx_ng_probe()` → `ssv6xxx_ng_sdio_writeb()` |
 | 7 | Allocate the three physically contiguous buffers (SDIO DMA 2 KiB, firmware bounce 32 KiB, RX frame 8 KiB) and the per-device copies of the four patched PHY/RF tables (§7.20) | `ssv6xxx_ng_alloc_buffers()`, `ssv6xxx_ng_tables_alloc()` |
 | 8 | Chip identity: `ADR_CHIP_ID_3..0` (`LONGSWAP` per word) → 16-char tag; `ADR_IC_TIME_TAG_0/1` → 64-bit tag | `ssv6xxx_ng_read_chip_info()` (in `efuse.c`) |
 | 9 | Efuse map: access enable `0xC0000328=0x11`, ID read `0xC2000128`, raw map walk `0xC200012C`/`0xC2000150`, restore `0x1800000a`; decode (every map read is bounds-checked against the length the card returned, `rd16(p, avail)`, so a short map cannot be read past the RX buffer) → chip identity, MAC, r-cal, SAR, crystal offset, TX power 1/2; `print_hex_dump` of the map and the parsed fields | `ssv6xxx_ng_efuse_read()` |
@@ -140,7 +140,7 @@ every `ieee80211_reconfig()`.
 
 ### 2.4 Remove (`sdio.c: ssv6xxx_ng_remove()`)
 
-the stats file (`ssv6xxx_ng_stats_exit()`, before the wiphy goes: §7.22) →
+the debugfs entry (`ssv6xxx_ng_debugfs_exit()`, before the wiphy goes: §7.22) →
 `ieee80211_unregister_hw()` (which calls `->stop`) → HCI stop (which
 masks every source with a final 0xff register write) → release the
 SDIO IRQ → free RX/TX/HCI state → release the WSID packet buffers from
@@ -243,7 +243,7 @@ All register/SRAM/frame accesses log address, value, length at `dev_dbg` and
 failures at `dev_err`, rate-limited on the per-transfer lines: a link that
 fails every transfer would otherwise bury, under one line per attempt, the
 phase-level `dev_err` that says which step died. Every failure also bumps the
-counter of its transfer class and `bus_err_streak` (`stats.h`), which the next
+counter of its transfer class and `bus_err_streak` (`debugfs.h`), which the next
 successful transfer clears. That count is the question a `-EILSEQ` in `dmesg`
 raises — a handful of isolated errors is a marginal clock, a stream is a dead
 link — and it cannot be answered from a log somebody has to keep watching.
@@ -275,7 +275,8 @@ per attempt (3):
   `fw_check_version()` has no vendor counterpart), return immediately
 ```
 
-`util.c` holds the pure arithmetic (`ssv6xxx_ng_fw_checksum()`,
+`util.c` (with the rate/timing arithmetic in `rate.c`) holds the pure
+arithmetic (`ssv6xxx_ng_fw_checksum()`,
 `ssv6xxx_ng_fw_block_count()`, `ssv6xxx_ng_fw_tail_len()`), unit tested
 against the real `firmware/ssv6051-sw.bin` (81176 bytes, 80 status blocks,
 16384-byte tail, checksum `0x0d0000`).
@@ -426,7 +427,7 @@ test pins the constant to the literal found in the image.
   current call sites pass `type = 0` (RX/security buffers), so the accounting
   branch is only live for a future TX-buffer user.
 
-### 5.4 Rate mapping (`util.c`)
+### 5.4 Rate mapping (`rate.c`)
 
 The vendor smuggles the hardware rate index through `rates[2]/[3].count` for
 its own rate-control algorithm. This driver uses `minstrel_ht`, so
@@ -539,13 +540,23 @@ wait behind every delivery.
   `ieee80211_rx_ni()` (process context: BH must be disabled, per
   `WARN_ON_ONCE(softirq_count() == 0)` in `net/mac80211/rx.c:5574`).
 * Hardware decryption (§5.8): a *data* frame the security engine decrypted
-  arrives with the IV, the MIC and the protected bit gone; for those the
-  driver clears `IEEE80211_FCTL_PROTECTED` and sets
-  `RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED` (vendor `_proc_data_rx_skb`), and
-  mac80211's `ieee80211_rx_h_decrypt()` returns `RX_CONTINUE` without touching
-  the frame (no second decryption, no software replay check — the engine is
-  programmed with `SCRT_RPLY_IGNORE`, as the vendor does). Protected data
-  frames with no matching station are dropped (`goto drop_rx`, vendor parity).
+  arrives with the IV and the MIC stripped; for those the driver clears
+  `IEEE80211_FCTL_PROTECTED` and sets `RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED`
+  (vendor `_proc_data_rx_skb`), and mac80211's `ieee80211_rx_h_decrypt()`
+  returns `RX_CONTINUE` without touching the frame (no second decryption, no
+  software replay check — the engine is programmed with `SCRT_RPLY_IGNORE`, as
+  the vendor does). The driver only claims that when the RX descriptor says so
+  (`ssv6xxx_ng_rx_desc_decrypted()`): the key bookkeeping (`has_hw_decrypt`)
+  says what the *station* is configured for, not what the engine did with this
+  frame. Frames it did not touch keep the protected bit and go to mac80211's
+  software crypto, counted in `rx_hw_dec_gated` (engine had the key and did not
+  use it) or `rx_prot_sw` (no hardware claim to make). The group decision uses
+  `is_multicast_ether_addr()`, not broadcast only: 224.x/`33:33` frames are
+  keyed with the GTK while addressed to a multicast address.
+  Nothing is dropped for address reasons: a protected frame whose `addr2` has no
+  station keeps the protected bit and reaches mac80211, which applies its own
+  filtering and counters (`rx_no_sta` counts what this driver used to drop
+  silently — the vendor's `goto drop_rx`, a deliberate deviation).
   Everything else — WEP, `hw_decrypt=0`, management frames — keeps the
   protected bit and mac80211's software crypto decrypts it.
 * `rxphy->aggregate` sets `RX_FLAG_NO_SIGNAL_VAL` (vendor parity). No
@@ -1195,9 +1206,61 @@ The pieces (vendor source named per item):
 * **RX marking.** §5.5. TKIP parity note: the engine strips the MIC and nobody
   verifies it (no `RX_FLAG_MIC_STRIPPED`, no software replay) — vendor parity,
   and TKIP is deprecated.
+* **Per-frame signal (measured 2026-12, RK322x).** The RX descriptor does say
+  whether the engine ran: decrypted frames arrive with the station's `wsid`
+  and `RxResult 0x2a`, untouched ones with `wsid 15` (bound to no WSID) and
+  `RxResult 0x3a` — bit 4 set over the same baseline.
+  `ssv6xxx_ng_rx_desc_decrypted()` (util.c) requires both conditions and the
+  marking is gated on it. On a link where decryption otherwise works this
+  alone converted 6 of 141 marked frames from ciphertext-claimed-decrypted
+  into software crypto (all `wsid 15`). The protected bit is *not* a usable
+  signal: it arrives set on decrypted frames too (had the engine cleared it,
+  the marking branch would never be entered and
+  `ieee80211_drop_unencrypted()` would reject every protected unicast frame).
+* **Frames the engine can never decrypt (measured 2026-12).** The MAC binds a
+  received frame to a hardware WSID by its *transmitter* address, and only two
+  WSIDs exist, both occupied by the associated station. Group traffic relayed
+  by a third party — SSDP, ARP from another host, IP multicast forwarded by the
+  AP with the original `addr2` — is therefore always unbound (`wsid 15`,
+  `RxResult 0x3a`) and always goes to software crypto; mac80211 decrypts it
+  anyway, finding the GTK through the link even with `rx->sta == NULL`. This
+  gated class is inherent to the hardware, not a driver miss: on a mixed-mode AP
+  (pairwise CCMP, group TKIP) every gated frame had a foreign `addr2` while the
+  AP's own group frames arrived decrypted, `RX_FLAG_DECRYPTED` set and LLC/SNAP
+  intact.
+* **RX diagnostics, the gate's canary (`rx_hw_dec`…).** Every marked frame's
+  payload is still classified (`ssv6xxx_ng_sec_payload_kind()`): LLC/SNAP →
+  stripped as expected, A-MSDU → not checkable this way (the payload starts
+  with the first subframe's DA), anything else → `rx_hw_dec_opaque`, which now
+  means the descriptor signal was not enough and the marking needs another
+  source. Counters in `stats`: `rx_hw_dec`, `rx_hw_dec_{snap,amsdu,opaque,short}`,
+  `rx_hw_dec_group` and `rx_hw_dec_group_snap` (group-addressed frames marked
+  decrypted — on a GTK=TKIP network the latter is the proof the engine does
+  TKIP), `rx_hw_dec_gated` with `_sta` (transmitter was the station: a bug) and
+  `_other` (foreign transmitter: inherent, previous bullet), `rx_prot_sw` (no
+  hardware claim to make), `rx_no_sta`;
+  plus a `sec: rx wsid …` detail line for the first
+  `SSV6XXX_NG_SEC_DIAG_FRAMES` frames after ifup and for the suspicious ones
+  after that.
 
-Hardware validation status: **pending** (build + unit tests only so far; run
-the WPA2/WPA1 matrix of §8 with `hw_decrypt` on and off).
+Hardware validation status: **partial**.
+
+* **CCMP, pairwise.** Confirmed on hardware (RK322x, `hw_decrypt=1`: ping 0 %
+  loss, `iperf3`). With the gate in place, 51 MB of downlink gave `rx_hw_dec`
+  30 817, all `rx_hw_dec_snap`, `rx_hw_dec_opaque` 0, 25 gated (0.08 %) and
+  `rx_no_sta` 0.
+* **TKIP, group.** Confirmed on a mixed-mode AP (2026-12: `PTK=CCMP
+  GTK=TKIP`): `rx_hw_dec_group_snap` 12, i.e. the engine decrypted group frames
+  the AP sent with the TKIP GTK, ping 0 % loss, `rx_hw_dec_gated_sta` 0 and
+  `rx_hw_dec_opaque` 0. So the vendor's `use_wpa2_only = 1` is a configuration
+  choice, not a hardware limit: `ME_TKIP` works for the group key.
+* **Gate accounting.** `rx_hw_dec_gated_sta` 0 and `rx_hw_dec_gated_other`
+  70→99 over the same run: every gated frame had a foreign transmitter, the
+  inherent class of the previous bullet. `rx_prot_sw` stayed at 8 (the 4-way
+  handshake, before the keys are armed).
+* **Still open.** The AP where `hw_decrypt=1` loses all protected RX
+  (`todo.md`), and TKIP as a *pairwise* cipher (WPA-TKIP only, plan test 3).
+  WPA2/WPA1 matrix of §8 still to run.
 
 ## 6. Per-revision support
 
@@ -1299,8 +1362,10 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
    with a `dev_err` and an error return: MAC reset 10 000 reads, channel
    calibration 20×100, packet buffer alloc 20, mailbox 1 000.
 10. **No CLI / sysfs / smartlink / P2P / AP / power save.** The only debugfs
-    entry is the read-only `ssv6xxx_ng_stats` (`stats.c`) under the wiphy's
-    debugfs directory (removed explicitly on unregister, §7.22): SDIO CMD52/CMD53 counts and bytes, TX/RX frames, BA MPDUs
+    entry is the read-only `stats` (`debugfs.c`, built only with
+    `CONFIG_DEBUG_FS`: `ssv6xxx-ng-$(CONFIG_DEBUG_FS) += debugfs.o`, with no-op
+    inline stubs for `ssv6xxx_ng_debugfs_init/exit()` otherwise) under the wiphy's
+    debugfs directory (removed explicitly on unregister, §7.22): SDIO CMD52/CMD53 counts and bytes, TX/RX frames, the hardware-decryption diagnostics of §5.8 (`rx_hw_dec`, `rx_hw_dec_{snap,amsdu,opaque,short}`, `rx_prot_sw`, `rx_drop_no_sta`), BA MPDUs
     covered/acked, MPDUs marked RETRY by a BA walk (`ba_retry`) and how many
     of those lie past the peer's 64-bit BA bitmap horizon (`ba_beyond`), and
     BA window pressure on parked aggregates (`ba_win_full`: did not fit the
@@ -1428,8 +1493,14 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
     This driver uses `get_unaligned_le16()` for `MAC_1`/`BSSID_1` and for the
     `ADR_PEER_MAC0_1` half of a WSID address, leaving the reserved bits at 0.
     Behaviourally identical on the compared bits.
-22. **The `ssv6xxx_ng_stats` file is removed explicitly** in
+22. **The `stats` file is removed explicitly** in
     `ssv6xxx_ng_mac80211_unregister()`, *before* `ieee80211_unregister_hw()`.
+    The file exists only when the kernel is built with `CONFIG_DEBUG_FS`:
+    unlike `wiphy->debugfsdir` (unconditional in `cfg80211.h`), the whole
+    export is dead code without it — `debugfs_create_file()` is then a stub
+    returning `ERR_PTR(-ENODEV)`, leaving the `DEFINE_SHOW_ATTRIBUTE()` show
+    callback and fops unused — so `debugfs.o` is not built at all and
+    `debugfs.h` provides no-op stubs.
     The vendor has no debugfs entry; leaving ours to the wiphy teardown would
     keep `->private` pointing at a device that is about to be freed.
     `debugfs_remove()` waits for readers inside the seq_file callbacks, so no

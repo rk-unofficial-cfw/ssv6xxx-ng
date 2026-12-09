@@ -18,7 +18,7 @@
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 #include "ssv6xxx_ng.h"
-#include "stats.h"
+#include "debugfs.h"
 #include "ops.h"
 #include "phy_tables.h"
 #include "sec.h"
@@ -470,7 +470,7 @@ int ssv6xxx_ng_mac80211_alloc(struct ssv6xxx_ng_dev *d)
 	}
 
 	d->registered = true;
-	ssv6xxx_ng_stats_init(d);
+	ssv6xxx_ng_debugfs_init(d);
 
 	return 0;
 
@@ -493,7 +493,7 @@ void ssv6xxx_ng_mac80211_unregister(struct ssv6xxx_ng_dev *d)
 		return;
 
 	d->registered = false;
-	ssv6xxx_ng_stats_exit(d);
+	ssv6xxx_ng_debugfs_exit(d);
 	ieee80211_unregister_hw(d->hw);
 
 	kfree(d->channels);

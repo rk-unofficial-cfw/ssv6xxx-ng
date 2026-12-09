@@ -22,12 +22,16 @@ ssv6xxx-ng-y := main.o \
 		ampdu.o \
 		sec.o \
 		util.o \
+		rate.o \
 		ssv6051q_p1.o \
 		ssv6051q_p2.o \
 		ssv6051z.o \
 		ssv6051p.o \
-		phy_tables.o \
-		stats.o
+		phy_tables.o
+
+# The debugfs export is dead code without CONFIG_DEBUG_FS (debugfs_create_file()
+# is a stub then), so it is built only when the kernel provides the directory.
+ssv6xxx-ng-$(CONFIG_DEBUG_FS) += debugfs.o
 
 ccflags-y += -I$(src)
 ccflags-y += -I$(src)/regs

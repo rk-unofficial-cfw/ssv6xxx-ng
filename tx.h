@@ -10,7 +10,4 @@
 
 #include "ssv6xxx_ng.h"
 
-/* kbps for a mac80211 (MCS or legacy index) rate selection. */
-u32 ssv6xxx_ng_rate_kbps(bool is_ht, u8 idx, bool short_gi);
-
 #endif /* _SSV6XXX_NG_TX_H_ */

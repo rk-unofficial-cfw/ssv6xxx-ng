@@ -26,6 +26,9 @@
 /* Pulls in the verbatim vendor register/bitfield/descriptor headers. */
 #include "util.h"
 
+/* Rate index spaces, rate mapping and frame timing arithmetic. */
+#include "rate.h"
+
 /*
  * The vendor's generated PHY/RF tables are static arrays inside that header
  * in the reference driver. Here phy_tables.c holds the single writable copy,
@@ -489,7 +492,7 @@ struct ssv6xxx_ng_hci_txq_info2 {
 	u32 rsvd : 11;
 };
 
-/* Data-path counters, exported through <wiphy debugfs>/ssv6xxx_ng_stats. */
+/* Data-path counters, exported through <wiphy debugfs>/stats. */
 struct ssv6xxx_ng_stats {
 	atomic64_t cmd52;		/* byte register accesses */
 	atomic64_t cmd53_reg;		/* register-window transfers */
@@ -499,6 +502,28 @@ struct ssv6xxx_ng_stats {
 	atomic64_t bytes_rx;
 	atomic64_t tx_frames;		/* frames handed to SDIO */
 	atomic64_t rx_frames;		/* frames read off the bus */
+	/*
+	 * Hardware decryption (sec.c, spec.md §5.8). A frame is reported as
+	 * RX_FLAG_DECRYPTED only when the key bookkeeping *and* the RX
+	 * descriptor say the security engine ran
+	 * (ssv6xxx_ng_rx_desc_decrypted()); everything else keeps its
+	 * protected bit and goes to mac80211's software crypto, exactly as
+	 * with hw_decrypt=0. The payload classification counts the marked
+	 * frames and is the gate's canary: rx_hw_dec_opaque > 0 means a frame
+	 * was reported decrypted while still carrying its IV/MIC.
+	 */
+	atomic64_t rx_hw_dec;		/* protected data frames marked decrypted */
+	atomic64_t rx_hw_dec_snap;	/* ... payload starts with LLC/SNAP */
+	atomic64_t rx_hw_dec_amsdu;	/* ... A-MSDU: not checkable */
+	atomic64_t rx_hw_dec_opaque;	/* ... no SNAP: still looks encrypted */
+	atomic64_t rx_hw_dec_short;	/* ... too short to classify */
+	atomic64_t rx_hw_dec_group;	/* ... of which group-addressed */
+	atomic64_t rx_hw_dec_group_snap;/* ... group-addressed and LLC/SNAP */
+	atomic64_t rx_hw_dec_gated;	/* ... descriptor: engine did not run */
+	atomic64_t rx_hw_dec_gated_sta;	/* ... with addr2 == the station (a bug) */
+	atomic64_t rx_hw_dec_gated_other;/* ... with a foreign addr2 (inherent) */
+	atomic64_t rx_prot_sw;		/* protected frames left to mac80211 */
+	atomic64_t rx_no_sta;		/* ... of which addr2 matched no station */
 	atomic64_t ba_mpdus;		/* MPDUs covered by a BA walk */
 	atomic64_t ba_acked;
 	atomic64_t ba_retry;		/* MPDUs marked RETRY by a BA walk */
@@ -685,6 +710,7 @@ struct ssv6xxx_ng_dev {
 
 	bool started;
 	bool registered;		/* ieee80211_register_hw() succeeded */
+#ifdef CONFIG_DEBUG_FS
 	/*
 	 * The stats file, removed explicitly in mac80211_unregister() before
 	 * ieee80211_unregister_hw(): the wiphy's debugfs tree is torn down there,
@@ -692,6 +718,7 @@ struct ssv6xxx_ng_dev {
 	 * gone before the private data can be freed.
 	 */
 	struct dentry *stats_dentry;
+#endif
 	unsigned int saved_clock;
 
 	/* Saved 11b CCA registers for the scan window. */
@@ -732,8 +759,6 @@ int ssv6xxx_ng_reg_set_bits(struct ssv6xxx_ng_dev *d, u32 addr, u32 set,
 			    u32 clr);
 int ssv6xxx_ng_write_sram(struct ssv6xxx_ng_dev *d, u32 addr, const u8 *data,
 			  u32 size);
-int ssv6xxx_ng_readb(struct ssv6xxx_ng_dev *d, u8 reg, u8 *val);
-int ssv6xxx_ng_writeb(struct ssv6xxx_ng_dev *d, u8 reg, u8 val);
 int ssv6xxx_ng_bus_write(struct ssv6xxx_ng_dev *d, const void *buf, size_t len);
 int ssv6xxx_ng_bus_write_skb(struct ssv6xxx_ng_dev *d, struct sk_buff *skb);
 int ssv6xxx_ng_bus_read_frame(struct ssv6xxx_ng_dev *d, void *buf,

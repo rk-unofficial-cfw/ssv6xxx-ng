@@ -47,7 +47,7 @@
 #include <linux/jiffies.h>
 
 #include "ssv6xxx_ng.h"
-#include "stats.h"
+#include "debugfs.h"
 #include "ampdu.h"
 
 #define INDEX_PKT_BY_SSN(tid, ssn)					\

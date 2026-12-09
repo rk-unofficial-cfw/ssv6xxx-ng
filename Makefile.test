@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0
 #
-# Userspace unit tests for the kernel-independent helpers (util.c).
+# Userspace unit tests for the kernel-independent helpers (util.c, rate.c).
 #
 #   make -f Makefile.test test
 
@@ -14,8 +14,8 @@ BIN := tests/test_util
 
 all: $(BIN)
 
-$(BIN): tests/test_main.c util.c util.h
-	$(CC) $(CFLAGS) -I. -o $@ tests/test_main.c util.c
+$(BIN): tests/test_main.c util.c util.h rate.c rate.h
+	$(CC) $(CFLAGS) -I. -o $@ tests/test_main.c util.c rate.c
 
 test: $(BIN)
 	./$(BIN)

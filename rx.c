@@ -37,7 +37,7 @@
 #include "ssv6xxx_ng.h"
 #include "rx.h"
 #include "sec.h"
-#include "stats.h"
+#include "debugfs.h"
 
 #define SSV6XXX_NG_RSSI_SMOOTHING_SHIFT		5
 #define SSV6XXX_NG_RSSI_DECIMAL_POINT_SHIFT	6
@@ -210,6 +210,107 @@ void ssv6xxx_ng_rx_event(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 /* Data frames                                                              */
 /* ------------------------------------------------------------------------ */
 
+/*
+ * Hardware-decryption diagnostics.
+ *
+ * A frame marked RX_FLAG_DECRYPTED makes mac80211 skip its own decryption *and*
+ * ieee80211_drop_unencrypted()'s accounting, so a frame the engine did not
+ * touch would reach the stack as ciphertext with nothing recording it. The
+ * gate in ssv6xxx_ng_rx_data() now asks the descriptor first; this classifies
+ * the payload anyway, because the two must agree: rx_hw_dec_opaque > 0 means a
+ * frame was reported decrypted while still carrying its IV/MIC, i.e. the
+ * descriptor signal is not sufficient and the marking needs another source.
+ * The descriptor fields are logged beside it for the same reason.
+ *
+ * The detail lines are bounded to the first frames after ifup (enough to
+ * characterise the signature) and then only the suspicious ones, rate-limited:
+ * dmesg must stay readable.
+ */
+#define SSV6XXX_NG_SEC_DIAG_FRAMES	16
+
+static const char *ssv6xxx_ng_sec_payload_name(enum ssv6xxx_ng_sec_payload kind)
+{
+	switch (kind) {
+	case SSV6XXX_NG_SEC_PAYLOAD_SNAP:
+		return "snap";
+	case SSV6XXX_NG_SEC_PAYLOAD_AMSDU:
+		return "amsdu";
+	case SSV6XXX_NG_SEC_PAYLOAD_OPAQUE:
+		return "opaque";
+	case SSV6XXX_NG_SEC_PAYLOAD_SHORT:
+	default:
+		return "short";
+	}
+}
+
+static void ssv6xxx_ng_rx_sec_diag(struct ssv6xxx_ng_dev *d,
+				   struct sk_buff *skb,
+				   struct ieee80211_hdr *hdr,
+				   u16 fc,
+				   const struct ssv6200_rx_desc *rxdesc,
+				   bool group)
+{
+	struct ssv6xxx_ng_stats *s = &d->stats;
+	unsigned int hdrlen = ieee80211_hdrlen(hdr->frame_control);
+	enum ssv6xxx_ng_sec_payload kind;
+	const u8 *payload = NULL;
+	u32 avail = 0;
+	bool amsdu = false;
+
+	/*
+	 * A-MSDU present is bit 7 of the QoS control field, little-endian: the
+	 * first byte ieee80211_get_qos_ctl() points at.
+	 */
+	if (ieee80211_is_data_qos(fc))
+		amsdu = !!(ieee80211_get_qos_ctl(hdr)[0] &
+			   (IEEE80211_QOS_CTL_A_MSDU_PRESENT & 0xff));
+
+	if (skb->len > SSV6XXX_RX_DESC_LEN + hdrlen) {
+		payload = skb->data + SSV6XXX_RX_DESC_LEN + hdrlen;
+		avail = skb->len - SSV6XXX_RX_DESC_LEN - hdrlen;
+	}
+
+	kind = ssv6xxx_ng_sec_payload_kind(payload, avail, amsdu);
+
+	atomic64_inc(&s->rx_hw_dec);
+	if (group) {
+		atomic64_inc(&s->rx_hw_dec_group);
+		if (kind == SSV6XXX_NG_SEC_PAYLOAD_SNAP)
+			atomic64_inc(&s->rx_hw_dec_group_snap);
+	}
+	switch (kind) {
+	case SSV6XXX_NG_SEC_PAYLOAD_SNAP:
+		atomic64_inc(&s->rx_hw_dec_snap);
+		break;
+	case SSV6XXX_NG_SEC_PAYLOAD_AMSDU:
+		atomic64_inc(&s->rx_hw_dec_amsdu);
+		break;
+	case SSV6XXX_NG_SEC_PAYLOAD_SHORT:
+		atomic64_inc(&s->rx_hw_dec_short);
+		break;
+	default:
+		atomic64_inc(&s->rx_hw_dec_opaque);
+		break;
+	}
+
+	if (atomic64_read(&s->rx_hw_dec) <= SSV6XXX_NG_SEC_DIAG_FRAMES)
+		dev_dbg(d->dev, "ssv6xxx_ng: sec: rx wsid %u group %u payload %s "
+			"RxResult 0x%02x desc_len %u hdr_offset %u hdr_len %u "
+			"skb_len %u hdrlen %u avail %u unicast %u\n",
+			(unsigned int)rxdesc->wsid, group,
+			ssv6xxx_ng_sec_payload_name(kind),
+			(unsigned int)rxdesc->RxResult, (unsigned int)rxdesc->len,
+			(unsigned int)rxdesc->hdr_offset,
+			(unsigned int)rxdesc->hdr_len, skb->len, hdrlen, avail,
+			(unsigned int)rxdesc->unicast);
+	else if (kind == SSV6XXX_NG_SEC_PAYLOAD_OPAQUE)
+		dev_dbg_ratelimited(d->dev,
+			"ssv6xxx_ng: sec: rx wsid %u opaque payload while marked "
+			"decrypted (RxResult 0x%02x, skb_len %u)\n",
+			(unsigned int)rxdesc->wsid,
+			(unsigned int)rxdesc->RxResult, skb->len);
+}
+
 static void ssv6xxx_ng_rx_data(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 {
 	struct ssv6200_rx_desc *rxdesc = ssv6xxx_ng_rx_desc(skb);
@@ -356,37 +457,84 @@ static void ssv6xxx_ng_rx_data(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 	}
 
 	/*
-	 * Hardware decryption (sec.c): when the security engine holds the key
-	 * for this frame, the firmware delivers it already decrypted with the
-	 * IV and MIC stripped; clear the protected bit and tell mac80211 so
-	 * it skips its own decryption (vendor _proc_data_rx_skb,
-	 * smac/dev.c:5058-5113). Frames the engine did not touch (ciphers not
-	 * offloaded, hw_decrypt=0) keep the protected bit and go to mac80211's
-	 * software crypto.
+	 * Hardware decryption (sec.c): the security engine either ran for this
+	 * frame or it did not, and the descriptor says which
+	 * (ssv6xxx_ng_rx_desc_decrypted(), signature measured 2026-12). When it
+	 * did, the firmware delivers the frame with the IV and the MIC
+	 * stripped: clear the protected bit and tell mac80211, which then skips
+	 * its own decryption (vendor _proc_data_rx_skb, smac/dev.c:5058-5113).
+	 *
+	 * The key bookkeeping alone is not enough. It says "this station's
+	 * frames are hardware-decrypted", not "this frame was": frames that
+	 * arrive unbound (wsid 15) come up with the IV and MIC intact, and
+	 * claiming otherwise delivers ciphertext to the stack with mac80211's
+	 * decryption *and* its drop accounting skipped. Those keep the
+	 * protected bit and go to software crypto - the same path hw_decrypt=0
+	 * takes, which is the configuration validated on the networks where the
+	 * engine misbehaves.
+	 *
+	 * No frame is dropped here. A protected frame whose addr2 has no
+	 * station used to be dropped (vendor parity, rx_drop_no_sta); with
+	 * hw_decrypt=1 that silently removed traffic hw_decrypt=0 delivers, and
+	 * multicast addresses were the visible case because only broadcast was
+	 * routed to the group-key path. mac80211 now decides, with its own
+	 * counters, what to do with a frame nobody owns.
 	 */
 	if (ssv6xxx_ng_hw_decrypt_enabled(d) &&
 	    (ieee80211_is_data(fc) || ieee80211_is_data_qos(fc)) &&
 	    ieee80211_has_protected(fc)) {
-		bool rx_hw_dec;
+		bool group = is_multicast_ether_addr(hdr->addr1);
+		bool hw_owns;
 
-		if (is_broadcast_ether_addr(hdr->addr1)) {
-			struct ssv6xxx_ng_vif *vif_priv;
+		if (group) {
+			struct ssv6xxx_ng_vif *vif_priv = d->vif ?
+				(struct ssv6xxx_ng_vif *)d->vif->drv_priv : NULL;
 
-			if (!d->vif)
-				goto drop;
-			vif_priv = (struct ssv6xxx_ng_vif *)d->vif->drv_priv;
-			rx_hw_dec = vif_priv->has_hw_decrypt;
-		} else {
+			hw_owns = vif_priv && vif_priv->has_hw_decrypt;
+		} else if (!sta) {
 			/* Already looked up for the RSSI smoothing above. */
-			if (!sta)
-				goto drop;
-			rx_hw_dec = sta->has_hw_decrypt;
+			atomic64_inc(&d->stats.rx_no_sta);
+			hw_owns = false;
+		} else {
+			hw_owns = sta->has_hw_decrypt;
 		}
 
-		if (rx_hw_dec) {
+		if (hw_owns && ssv6xxx_ng_rx_desc_decrypted(rxdesc)) {
+			ssv6xxx_ng_rx_sec_diag(d, skb, hdr, fc, rxdesc, group);
 			hdr->frame_control &=
 				~cpu_to_le16(IEEE80211_FCTL_PROTECTED);
 			rxs->flag |= RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED;
+		} else if (hw_owns) {
+			/*
+			 * The engine held the key and the descriptor says it did
+			 * not run: the frame keeps its IV/MIC and goes to software
+			 * crypto. On a link where the engine never runs this is
+			 * every frame, so leave a bounded trace of why
+			 * (wsid/RxResult) instead of only counting it.
+			 */
+			/*
+			 * Frames relayed by a third party can never be bound to a
+			 * hardware WSID (only the AP's two exist), so their gating
+			 * is inherent; a frame the station sent being gated is the
+			 * bug this pair of counters exists to find (spec.md §5.8).
+			 */
+			if (ether_addr_equal(hdr->addr2, d->bssid))
+				atomic64_inc(&d->stats.rx_hw_dec_gated_sta);
+			else
+				atomic64_inc(&d->stats.rx_hw_dec_gated_other);
+
+			if (atomic64_inc_return(&d->stats.rx_hw_dec_gated) <=
+			    SSV6XXX_NG_SEC_DIAG_FRAMES)
+				dev_dbg(d->dev,
+					"ssv6xxx_ng: sec: rx gated wsid %u group %u "
+					"RxResult 0x%02x skb_len %u addr1 %pM addr2 %pM "
+					"(engine had the key, descriptor says it did "
+					"not run)\n",
+					(unsigned int)rxdesc->wsid, group,
+					(unsigned int)rxdesc->RxResult, skb->len,
+					hdr->addr1, hdr->addr2);
+		} else {
+			atomic64_inc(&d->stats.rx_prot_sw);
 		}
 	}
 
