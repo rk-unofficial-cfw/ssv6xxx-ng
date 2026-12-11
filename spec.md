@@ -37,7 +37,7 @@ Every step names the function and file that implements it.
 | # | Step | Function |
 |---|---|---|
 | 1 | `ieee80211_alloc_hw()` with `sizeof(struct ssv6xxx_ng_dev)`; init mutexes/locks/queues; `sdio_set_drvdata()` | `ssv6xxx_ng_probe()` |
-| 2 | Card quirks `MMC_QUIRK_LENIENT_FN0 \| MMC_QUIRK_BLKSZ_FOR_BYTE_MODE`; then, **only with `CONFIG_PM`** (as the vendor probe, `hwif/sdio/sdio.c:1312`), one PMU wakeup pulse on `REG_PMU_WAKEUP` (0x01, 10 ms, 0x00) before the function is enabled. A failure is only a warning | `ssv6xxx_ng_probe()`, `ssv6xxx_ng_sdio_pmu_wakeup()` |
+| 2 | Card quirks `MMC_QUIRK_LENIENT_FN0 \| MMC_QUIRK_BLKSZ_FOR_BYTE_MODE`; then one PMU wakeup pulse on `REG_PMU_WAKEUP` (0x01, 10 ms, 0x00) before the function is enabled, **unconditionally**. Deliberate deviation: the vendor probe (`hwif/sdio/sdio.c:1312`) compiles `ssv6xxx_do_sdio_wakeup()` only under `CONFIG_PM` because its PM block lives there, but the pulse is a chip wakeup, and the vendor's own `interface_reset()` sends the same one regardless of the kernel configuration — gating it on `CONFIG_PM` would silently drop a probe step on a `CONFIG_PM=n` build. A failure is only a warning | `ssv6xxx_ng_probe()`, `ssv6xxx_ng_sdio_pmu_wakeup()` |
 | 3 | `sdio_enable_func()`, `sdio_set_block_size(128)` | `ssv6xxx_ng_probe()` |
 | 4 | Read the data/register I/O windows from FBR 0x00–0x02 / 0x70–0x72 | `ssv6xxx_ng_read_ports()` |
 | 5 | Output timing = 3, Fn1 status cleared. No `REG_INT_MASK` write: the vendor writes raw 0xff (all sources masked) at this point, but nothing can assert before ->start (chip in reset during the download, `sdio_claim_irq()` only in `hci_start()`, which programs the real mask right after the claim); writing the enabled mask 0xff through the ng wrapper would instead clear the register (1 = masked) and enable every source — the opposite of the vendor's intent | `ssv6xxx_ng_probe()` → `ssv6xxx_ng_sdio_writeb()` |
@@ -91,11 +91,12 @@ right after it.
 | 1 | `deinit_mac()` (release the previous instance's WSID packet buffers and any partial set) then `init_mac()` **on every start**, as `ssv6200_start()` does: MAC soft reset + full MAC re-programming + fresh WSID packet buffers; the stations that survived a restart get their hardware WSID re-programmed | `ssv6xxx_ng_deinit_mac()`, `ssv6xxx_ng_init_mac()`, `ssv6xxx_ng_sta_wsid_program()` |
 | 2 | Firmware download + self-check (3 attempts); on success one info-level line with the image name, the identification it carries (`V7.6.0`, build date/time) and the checksum | `ssv6xxx_ng_fw_download()` (`firmware.c`) |
 | 3 | `ADR_TX_SEG == SSV6XXX_NG_FW_VERSION` (16380) version gate; mismatch is fatal | `ssv6xxx_ng_fw_check_version()` |
-| 4 | `INIT_CALI` host command: `init_iqk_cfg` + PHY/RF tables, then `mdelay(50)` | `ssv6xxx_ng_do_iq_calib()` |
-| 5 | Z/P only: latch `ch_cfg[].ch1_12_value` from the calibrated registers | `ssv6xxx_ng_start()` |
-| 6 | Tune the current channel (or `def_chan`) | `ssv6xxx_ng_set_channel()` |
-| 7 | `ADR_PHY_EN_1` macro-engine bit (the vendor's "firmware version OK" step) | `ssv6xxx_ng_reg_set_bits()` |
-| 8 | HCI start (claim the IRQ, RX + resource-low mask, IRQ trigger), `rf_enable()`, `ieee80211_wake_queues()`, one `schedule_work(rx_work)` to drain the frames queued during `->start`; then the single info-level `ifup: done` line (firmware version, channel, bus clock) | `ssv6xxx_ng_hci_start()`, `ssv6xxx_ng_rf_enable()`, `ssv6xxx_ng_rx_queue()` |
+| 4 | `ADR_PHY_EN_1` macro-engine bit — the vendor's "firmware version OK" step, which it also does before calibrating | `ssv6xxx_ng_reg_set_bits()` |
+| 5 | TX power for `hw->conf.power_level` (see §4), so the calibration below is handed the level that is really on the air | `ssv6xxx_ng_apply_tx_power()` |
+| 6 | `INIT_CALI` host command: `init_iqk_cfg` (with the TX_SCALE bytes just programmed) + PHY/RF tables, then `msleep(50)`. The only `INIT_CALI` of the session — a later power change just reprograms the register (§4) | `ssv6xxx_ng_do_iq_calib()` |
+| 7 | Z/P only: latch `ch_cfg[].ch1_12_value` from the calibrated registers | `ssv6xxx_ng_start()` |
+| 8 | Tune the current channel (or `def_chan`), which ends with its own TX power apply for that channel | `ssv6xxx_ng_set_channel()` |
+| 9 | HCI start (claim the IRQ, RX + resource-low mask, IRQ trigger), `rf_enable()`, `ieee80211_wake_queues()`, one `schedule_work(rx_work)` to drain the frames queued during `->start`; then the single info-level `ifup: done` line (firmware version, channel, TX power level, bus clock) | `ssv6xxx_ng_hci_start()`, `ssv6xxx_ng_rf_enable()`, `ssv6xxx_ng_rx_queue()` |
 
 A plain `ifdown`/`ifup` therefore re-runs the whole MAC bring-up: `init_mac()`
 resets the MAC, zeroes every WSID key block and allocates a fresh set of packet
@@ -159,6 +160,31 @@ freed). No further `REG_INT_MASK` write: the vendor's raw 0xff at this point
 is the state `hci_stop()` has already left behind, and writing the enabled
 mask 0xff through the ng wrapper would clear the register instead (1 = masked).
 
+### 2.5 System suspend/resume (`sdio.c`, under `CONFIG_PM`)
+
+`.drv.pm` on the SDIO driver (`ssv6xxx_ng_pm_ops`, built by
+`DEFINE_SIMPLE_DEV_PM_OPS` only when the kernel has `CONFIG_PM`), with the
+vendor's `ssv6xxx_sdio_suspend()`/`ssv6xxx_sdio_resume()`
+(`hwif/sdio/sdio.c:1367`, `:1459`) reduced to what this driver needs. No
+WoWLAN, so cfg80211 leaves every interface and `__ieee80211_suspend()` calls
+`->stop()`, i.e. `ieee80211_stop_device()`: by the time `.suspend` runs the HCI
+is stopped, the SDIO IRQ is released and every work item is cancelled, and the
+resume's `ieee80211_reconfig()` calls `->start()` again (§2.2), which re-runs
+`init_mac()` and re-downloads the firmware. Nothing is rebuilt in the PM
+callbacks.
+
+| Step | Suspend | Resume |
+|---|---|---|
+| 1 | `ssv6xxx_ng_sdio_trigger_pmu()`: the three RX flows to the trash can, then `SSV6XXX_HOST_CMD_PS` with dummy 0 — the firmware is told the host is going away. Under `drain_mutex` + `rx_mutex`, as `interface_reset()` runs it (§5.1) | `ssv6xxx_ng_sdio_pmu_wakeup()`: the `REG_PMU_WAKEUP` pulse 0x01 – 10 ms – 0x00, under the same two mutexes |
+| 2 | `sdio_get_host_pm_caps()`; when `MMC_PM_KEEP_POWER` is advertised, `sdio_set_host_pm_flags(MMC_PM_KEEP_POWER)` keeps the card powered and the firmware resident | if the previous suspend could not keep power, a warning says the chip was reset and `->start()` reloads the firmware |
+
+The `->stop(hw, suspend)` flag is logged (`ifdown: stop (system suspend)`), so a
+suspend cycle is visible in `dmesg` without dynamic debug. `MMC_PM_KEEP_POWER`
+comes from the device tree (`keep-power-in-suspend`,
+`drivers/mmc/core/host.c:374`; `rk322x-tvbox.dtsi:165` sets it) — a host that
+does not advertise it power-cycles the card, which is exactly the case §7.30
+describes.
+
 ## 3. Module parameters
 
 | Parameter | Type | Default | Meaning |
@@ -168,7 +194,8 @@ mask 0xff through the ng wrapper would clear the register instead (1 = masked).
 | `crystal_type` | uint | 24 | 24/26/40 MHz, selects the `vt_tbl` row |
 | `volt_regulator` | uint | 1 | 0 = DCDC, 1 = LDO |
 | `def_chan` | uint | 6 | channel programmed by `init_hw()` in probe, before the first `set_channel()` |
-| `tx_gain_gn` | uint | 0 | index into `wifi_tx_gain[]`, 0 = chip default |
+| `tx_max_eirp_dbm` | uint | 18 | EIRP in dBm the module radiates at TX gain level 0: declared as every channel's `max_power` **and** the anchor of the dBm→gain-level mapping (§4). A **datasheet estimate**, not a measurement: conducted output plus antenna gain. Clamped to 1-30 (no 2.4 GHz domain allows more, 0 would declare a radio that transmits nothing) with a `pr_warn`. cfg80211 keeps `chan->max_power = min(this, the domain's max_reg_power)`, so the domain still wins; this parameter only stops the driver from overstating the hardware |
+| `tx_gain_gn` | uint | 0 | index into `wifi_tx_gain[]` (0 = loudest row, one step ≈ **-0.5 dB**), 0 = chip default. Can only make the power **quieter** than the regulatory level: the driver programs `max(regulatory level, this)` (§4) |
 | `tx_gain_b` | uint | 0 | as above for 11b |
 | `tx_id_threshold` | uint | 63 | max TX IDs in flight (`ADR_TRX_ID_THRESHOLD`, 8-bit field, clamped 1-127; vendor 63). 19 stalls TCP under loss at MCS 7 where 63/64 sustain 18.1 Mbit/s uplink |
 | `max_aggr_num` | uint | 24 | max MPDUs per TX A-MPDU (clamped 1-24; vendor `volatile int max_aggr_num`, a runtime knob there too). Sets the per-TID `agg_num_max` and the aggregation fill limit. With the 64-slot BA window only 64/24 ≈ 2.67 aggregates fit in flight: a third parked aggregate waits for BA completions and increments `ba_win_full` (`flush_early()` refuses to send an aggregate that does not fit the window, vendor parity) — lowering it trades per-aggregate overhead for window room and faster ACK turnaround |
@@ -204,6 +231,54 @@ MAC resolution order: `mac` parameter → efuse → vendor default
   negotiated RX window).
 * `interface_modes = BIT(NL80211_IFTYPE_STATION)`; one address.
 * 2.4 GHz band, channels 2412–2484 MHz (1–14), the vendor's 12 legacy rates.
+  `max_power` is the `tx_max_eirp_dbm` parameter (default 18 dBm, a datasheet
+  estimate — conducted output plus antenna gain, §3) patched into the channel
+  copy at probe time; the band table itself declares no power. It must be what
+  TX gain level 0 really radiates, because cfg80211 turns it into the ceiling
+  the rest of the stack works against: `chan->max_power = min(orig_mpwr, the
+  regdomain's max_reg_power)` (`net/wireless/reg.c`), and mac80211 derives
+  `hw->conf.power_level` from it. Declaring more than the PA delivers would
+  just make `iw phy` lie. It is also the anchor of the dBm to gain-level mapping:
+  `ssv6xxx_ng_tx_level_for_dbm()` turns the target into an index into
+  `wifi_tx_gain[]` (level 0 = this EIRP, one step ≈ −0.5 dB, 14 = quietest) and
+  `ssv6xxx_ng_apply_tx_power()` (in `init.c`) rewrites `ADR_TX_GAIN_FACTOR`.
+  The target is the minimum of the two values mac80211 itself takes the minimum
+  of: `hw->conf.power_level` (channel ceiling + user setting) and the vif's own
+  `bss_conf.txpower`. The second one matters because with
+  `NL80211_FEATURE_VIF_TXPOWER` (which mac80211 sets) `iw dev wlan0 set txpower`
+  updates only the vif level and notifies `BSS_CHANGED_TXPOWER`, deferring
+  `hw->conf.power_level` to the next channel change — so power is applied from
+  `bss_info_changed()` on that notification too, and `->config` handles
+  `IEEE80211_CONF_CHANGE_POWER` for the hw-wide path. A software scan runs one
+  `set_channel()` per probe, so a power change arriving meanwhile is left to the
+  tuning that closes the scan (`d->scanning`) instead of poking the radio
+  between channels. `get_txpower()` reports the last target programmed (nominal,
+  from the anchor) so `iw dev info` agrees with the hardware.
+  Note `iw` takes **mBm**: `fixed 1500` is 15 dBm; mac80211 refuses anything
+  that is not a multiple of 100 with `-EOPNOTSUPP`
+  (`net/mac80211/cfg.c:3740`). Level 0 restores the revision default bit-exactly
+  (`ops->def_tx_gain`, or the `tx_gain_gn`/`tx_gain_b` rows when set): Z's
+  `0x60606060` is not a table row and Q programs 2 for 11b and 5 for 11g/n, so
+  the driver rebuilds the value from that baseline instead of assuming one row.
+  The two parameters can only make the level quieter (`max(level, param)`).
+  Range covered: 14 steps × 0.5 dB = 7 dB below the anchor; below that the
+  quietest row is used.
+  **`INIT_CALI` is sent once per `->start()` and never at runtime.** Measured
+  2026-12-11 on an RK322x: re-sending it on a live link (2.2 KB host command +
+  `msleep(50)`) left the radio receiving and barely transmitting — `iw link`
+  reported 5602 RX packets against 39 TX with `-32 dBm` signal and no bus error
+  anywhere, and DHCP never completed. `->start` applies the level *before*
+  `do_iq_calib()`, so the one calibration always carries the level in force;
+  a change made afterwards only reprograms the register, and the PHY image is
+  updated so the next ifup calibrates for the new power.
+* A channel the regulatory domain marks `IEEE80211_CHAN_DISABLED` is **refused
+  by the driver**, not only by the stack: `->config` returns `-EINVAL` on a
+  `CHANGE_CHANNEL` for such a chandef and `->start` refuses to bring the radio
+  up on one (both log `dev_err`). cfg80211 and mac80211 should never ask — with
+  `country IT` the 14 is already `(disabled)` in `iw phy` — so this only makes
+  the "never radiate there" invariant the driver's own. mac80211 tolerates a
+  failing `->config` (`net/mac80211/main.c:202-219`, the `WARN_ON(ret)` is
+  commented out), so the refusal cannot wedge the stack.
 * `ht_cap`: `SM_PS`, RX STBC one stream, `SGI_20`, no greenfield, no 40 MHz,
   `ampdu_factor = 32K`, `ampdu_density = 8`, `rx_mask[0] = 0xff`,
   `tx_params = TX_DEFINED`, `rx_highest = 72`.
@@ -216,10 +291,14 @@ MAC resolution order: `mac` parameter → efuse → vendor default
   `prepare_multicast`, `configure_filter`, `bss_info_changed`, `conf_tx`,
   `sw_scan_start`, `sw_scan_complete`, `sta_add`, `sta_remove`, `set_key`
   (hardware decryption only; always `-EOPNOTSUPP`, §5.8), `get_tsf`,
+  `get_txpower` (the last target programmed, so `iw dev info` reflects it),
   `ampdu_action` (always installed; every action whose capability is missing
   returns `-EOPNOTSUPP`), plus the `ieee80211_emulate_*_chanctx` quartet.
 * Deliberately absent: `set_tim`, `sta_notify`, `sta_state`,
-  `get_survey`, `flush`, real chanctx, suspend/resume.
+  `get_survey`, `flush`, real chanctx. System suspend/resume is not a mac80211
+  op here: the SDIO device carries it (§2.5), because with no WoWLAN support
+  `__ieee80211_suspend()` takes the interface down through `->stop()` and
+  resumes it through `->start()`, leaving nothing for `->suspend` to do.
 
 ## 5. Data paths
 
@@ -1702,11 +1781,56 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
    adopted — every snapshot of a measured session compared against the byte reads,
    zero disagreements — and that evidence is what replaced the fallback path
    (§5.1).
+27. **TX power is applied at runtime, not once at probe.** The vendor writes
+   `ADR_TX_GAIN_FACTOR` once (`smac/init.c:1274-1295`) and has no regulatory
+   handling at all — no reference to `power_level` or `max_reg_power` — so
+   `iw set txpower` cannot work there either. Here
+   `ssv6xxx_ng_apply_tx_power()` (`init.c`) maps the power target — the minimum
+   of `hw->conf.power_level` (channel ceiling, user setting) and the vif's
+   `bss_conf.txpower` (`iw set txpower` with `NL80211_FEATURE_VIF_TXPOWER`) —
+   onto the vendor's own 15-row table (`wifi_tx_gain[]`, level 0
+   loudest, ~0.5 dB per step) and rebuilds the register value from the revision
+   default so level 0 stays bit-exact. Called from the end of `set_channel()`,
+   from `->config` on `IEEE80211_CONF_CHANGE_POWER` and from
+   `bss_info_changed()` on `BSS_CHANGED_TXPOWER`; the `tx_gain_gn`/`tx_gain_b`
+   parameters keep the vendor's "0 = do not override" and can only make it
+   quieter. Measured 2026-12-11 on an RK322x: `set txpower fixed 1500` writes
+   `0x565b565b` (row 6) and `iw dev info` reports 15 dBm through
+   `get_txpower()`. Re-sending `INIT_CALI` from the same path was tried and
+   reverted: on a live link it left the radio receiving and barely transmitting
+   (5602 RX vs 39 TX packets, no bus error, DHCP never completed), so the
+   calibration stays once per `->start()` (§4).
+28. **The probe-time PMU wakeup is not gated on `CONFIG_PM`.** The vendor
+   compiles `ssv6xxx_do_sdio_wakeup()` (`hwif/sdio/sdio.c:1312`) only inside its
+   `#ifdef CONFIG_PM` block, but the pulse on `REG_PMU_WAKEUP` (0x01, 10 ms,
+   0x00) is a chip wakeup, not a power-management callback, and the vendor's own
+   `interface_reset()` sends the same pulse with no such guard. Tying a probe
+   step to a kernel configuration would drop it silently on a `CONFIG_PM=n`
+   build, so `ssv6xxx_ng_probe()` always sends it (§2.1, step 2).
+29. **Suspend/resume do not touch the SDIO clock.** The vendor drops it to 25 MHz
+   in `ssv6xxx_sdio_suspend()` (`ssv6xxx_low_sdio_clk()`) and raises it back in
+   `ssv6xxx_sdio_resume()` (`ssv6xxx_high_sdio_clk()`), poking
+   `host->ios.clock` and calling `host->ops->set_ios()` behind the mmc core's
+   back. The clock belongs to the SDIO stack here — device-tree
+   `max-frequency` and the host configuration — exactly as `bus_clock()`
+   already argues for the running interface (§5.1), so the PM callbacks leave it
+   alone and only read it for the log.
+30. **A missing host PM capability does not fail the system suspend.** The
+   vendor returns `-EINVAL` when the host does not advertise
+   `MMC_PM_KEEP_POWER`, which aborts the whole suspend for a device-tree
+   property (`keep-power-in-suspend`); a failed `HOST_CMD_PS` write does the
+   same there. Here both are logged (`pm: host cannot keep the card powered`
+   at warning level, `pm: suspend: PS command failed` at error level) and the
+   suspend proceeds: without the capability the card is power-cycled, and the
+   `->start()` that follows the resume rebuilds the firmware from scratch
+   either way (§2.5). The driver cannot re-probe the SDIO function from inside
+   its own PM callback, so a card that lost power *and* is not re-enumerated by
+   the mmc core surfaces as a failed `->start()`, not as a hung resume.
 
 ## 8. Verification
 
-* `./build.sh tests` — 303 assertions in `ssv6xxx-ng/tests/test_main.c`
-  (312 with `-f` over the real image):
+* `./build.sh tests` — 314 assertions in `ssv6xxx-ng/tests/test_main.c`
+  (323 with `-f` over the real image):
   firmware layout/checksum golden values (including the real 81176-byte
   image) and the identification strings it carries (`V7.6.0`,
   `Nov  6 2017`, `09:17:27`), plus `ssv6xxx_ng_fw_ident()` behaviour on an
@@ -1714,7 +1838,10 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
   of a synthetic image (the scan must stay inside the length it was given), rate mapping both ways (`rate_hw_to_mac` for RX and
   `rate_hw_to_tx` for the tx status chain, with its `IEEE80211_TX_RC_*`
   encoding), `frame_hdrlen()` combinations,
-  `non_ht`/`ht` frame durations, efuse decoding (blank map, R-cal + MAC,
+  `non_ht`/`ht` frame durations, the TX power level mapping
+  (`test_tx_level()`: 0.5 dB steps below the anchor, level 0 above it, the
+  `IEEE80211_UNSET_POWER_LEVEL` case and the `max_level` clamp), efuse decoding
+  (blank map, R-cal + MAC,
   `addr_increase_copy()`), and layout guards on the vendor structures
   (descriptor = 80 bytes = `TXPB_OFFSET`, RX descriptor + PHY info = 36,
   `ssv6xxx_ch_cfg` = 12, `ssv6xxx_iqk_cfg` = 28, PHY info tables 39/39/8),
@@ -1845,7 +1972,7 @@ ordered-workqueue two-stage RX refactor):
 | `ampdu: tid N out of range` | a data frame whose QoS control field carries a TID of 8..15 (mac80211 masks it for frames it builds itself, an injected frame keeps it). The frame takes the single-MPDU path: the per-TID state has 8 entries and indexing it with 8..15 would run past `ampdu_tid[]`. |
 | `ampdu: ADR_BA_CTRL = 0xb (TA <mac> tid N ssn N)` | RX BA session programmed (`RX_START`). |
 | `ampdu: RC report wsid N (mac): M MPDUs, A acked, T attempts at rate R, ack_signal 0x…` | the firmware answered `SOC_EVT_RC_MPDU_REPORT` (at most one per station per 40 ms, §5.7) with its counters for the **interval** since the previous report: `M` MPDUs, `A` acked, `T` transmissions at firmware rate `R` (measured 2026-12: 24–55 MPDUs, `M == A`, `T` 0–8 above `M`, one report per ~51 ms). **Diagnostic only**: the frame was already completed on its SDIO write. `ack_signal` is printed raw because it decodes to nothing. The event id also proves the `SOC_EVT_*` enumeration is not shifted (`host event 2`). |
-| `rx: host event N (NAME) seq S len L` | one line per firmware `HOST_EVENT`, before any dispatch: `N` is `evt->h_event`, `NAME` its symbol from `regs/ssv6200_common.h` (`unknown` when no branch handles it), `S` the firmware's event sequence number, `L` the event length. **The only way to learn which events this firmware sends at all** — in particular whether any of the unhandled enumeration values (`GET_REG_RESP`, `LOG`, `USER_END`, and `NOA`/`CMD_RESP`/`SCAN_RESULT`/`DEAUTH` in a build that defines them) ever appears. Events are sparse, so turning the module's dynamic debug on does not flood the ring. |
+| `rx: host event N (NAME) seq S len L` | one line per firmware `HOST_EVENT`, before any dispatch: `N` is `evt->h_event`, `NAME` its symbol from `regs/ssv6200_common.h` (`unknown` when no branch handles it), `S` the firmware's event sequence number, `L` the event length. **The only way to learn which events this firmware sends at all** — in particular whether any of the unhandled enumeration values (`GET_REG_RESP`, `LOG`, `USER_END`, and `CMD_RESP`/`SCAN_RESULT`/`DEAUTH` in a `USE_CMD_RESP` build) ever appears. `SOC_EVT_NOA` is deliberately **not** decoded: `regs/ssv6200_common.h:274` lists it inside a `CONFIG_P2P_NOA` block this build does not define, and defining it would shift `SOC_EVT_USER_END` and every later entry by one, mis-dispatching `RESET_HOST`/`WATCHDOG_TRIGGER`; a P2P firmware's `NOA` is the number `USER_END` has here, so the raw id is logged instead of a guessed name. Events are sparse, so turning the module's dynamic debug on does not flood the ring. |
 | `hci: TX stalled NNNNms (probe K/10): pages U/U ids U/U txq0..3 U/U/U/U txq4 U (id threshold U)` | the stall probe sampled a drain that has made no progress for ~1 s with frames still queued (§5.3). `pages`/`ids` are the firmware's own use counters from `ADR_TX_ID_ALL_INFO`/`_INFO2` and `txqN` the room it reports per queue. **Rising `pages` across samples = page leak (firmware never released them); constant `pages` with `ids` at the threshold = ID leak; both frozen with the backlog growing = the firmware stopped draining altogether.** |
 | `hci: backlog A/B/C/D/E frames, hci_start N` | the per-hardware-queue backlog at the same sample; a queue with a backlog and 0 written frames is where the drain is stuck. |
 | `hci: qN held back: N bytes need P pages, have pages U ids U qleft U budget U` | `dev_dbg` (needs `dynamic_debug` on the module): *why* `hci_xmit()` stopped while a stall is in progress — firmware pages, IDs, per-queue space, or the `tx_burst_pages` budget (the last is the normal pacing path). |
@@ -1879,15 +2006,21 @@ cycle prints exactly seven lines (`sdio.c`, `efuse.c`, `init.c`, `firmware.c`,
 | `chip: <rev> (identity 0x…), id '<16 chars>', tag 0x…` | revision ops in use (resolved from the efuse chip identity, §6), the `ADR_CHIP_ID_3..0` ASCII factory tag and the 64-bit `ADR_IC_TIME_TAG_0/1` IC lot/timestamp |
 | `efuse: mac <addr>, r_cal 0x… sar 0x… xtal_off 0x… txp1 0x… txp2 0x…` | the decoded efuse map, i.e. what the part was calibrated with (`cfg.r_calbration_result`/`sar_result`/`crystal_frequency_offset`/`tx_power_index_1/2`). All zeros means the map carries no calibration; a blank efuse additionally prints `efuse: blank map, no MAC or calibration data` before the `chip:` line |
 | `mac: <addr> (efuse\|module parameter\|vendor default)` | the address the interface actually uses and where it came from (§3) |
-| `phy: crystal N MHz, <DCDC\|LDO> regulator, TX gain gn/b N/N[(chip default)], TX_SCALE 11b 0x… 11b_0d5 0x… 11g 0x… 11g_0d5 0x…, default channel N` | what `init_hw()` programmed: `TX_SCALE` is the four bytes of `ADR_TX_GAIN_FACTOR` (`GET_TX_SCALE_*`), the revision default with the `tx_gain_gn`/`tx_gain_b` rows applied. The per-band efuse offset (`txp1` ≤ ch 7, `txp2` above) is added per channel at debug level, `phy: ch N locked (vtune 0x…), TX gain offset …` |
+| `phy: crystal N MHz, declared EIRP N dBm, <DCDC\|LDO> regulator, TX gain gn/b N/N[(chip default)], TX_SCALE 11b 0x… 11b_0d5 0x… 11g 0x… 11g_0d5 0x…, default channel N` | the declared `max_power` (§4: the `tx_max_eirp_dbm` parameter) and what `init_hw()` programmed: `TX_SCALE` is the four bytes of `ADR_TX_GAIN_FACTOR` (`GET_TX_SCALE_*`), the revision default with the `tx_gain_gn`/`tx_gain_b` rows applied. The per-band efuse offset (`txp1` ≤ ch 7, `txp2` above) is added per channel at debug level, `phy: ch N locked (vtune 0x…), TX gain offset …` |
 | `firmware: '<name>' V7.6.0 built Nov  6 2017 09:17:27, N bytes, checksum 0x…` | what was downloaded and self-checked; the identification is parsed out of the image (§5.2) and the line drops that part if a build has no strings |
-| `ifup: done, firmware v16380, channel N, bus N Hz` | the version that actually booted (the gate in §5.2 accepted it), the tuned channel and the SDIO clock it ended up on |
+| `ifup: done, firmware v16380, channel N, tx power N dBm (level N), bus N Hz` | the version that actually booted (the gate in §5.2 accepted it), the tuned channel, the TX power mac80211 asked for and the gain level §4 programmed for it, and the SDIO clock it ended up on. A plain `ip link set up` has no channel yet, so no `power_level` either: the line then says `tx power unset` and the radio runs on the chip default. Later power changes are logged at debug level (`phy: TX power target … dBm, level …`), so `iw set txpower` adds no info-level lines |
 | `ifdown: done, channel N` | the channel the radio was still tuned to when `->stop` ran |
 
 Everything else needs `echo 'module ssv6xxx_ng +p' > /proc/dynamic_debug/control`:
 register/SRAM/frame traffic, the A-MPDU state machine (§8.1), the stall probe,
 the per-channel `phy:` lines (one per channel change, so silent by default —
-a scan sweeps 13 of them), and the two hex dumps (efuse map, firmware image).
+a scan sweeps 13 of them), the suspend/resume steps of §2.5 (`pm: suspend, host
+PM caps 0x…`, `pm: suspended, card powered`, `pm: resumed, PMU wakeup sent`,
+plus `ifdown: stop (system suspend)` in place of the usual `ifdown: stop`), and
+the two hex dumps (efuse map, firmware image). The two PM cases that change what
+the driver can do are warnings on purpose and show in `dmesg` unasked:
+`pm: host cannot keep the card powered …` and `pm: resuming after a power cut
+…`.
 The dumps are `print_hex_dump_debug()` on purpose: `print_hex_dump()` writes to
 the ring buffer at `KERN_DEBUG` and *does* show up in `dmesg` with dynamic debug
 off.

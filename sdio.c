@@ -686,13 +686,50 @@ static int ssv6xxx_ng_sdio_pmu_wakeup(struct sdio_func *func)
 }
 
 /*
+ * Vendor ssv6xxx_sdio_trigger_pmu() (hwif/sdio/sdio.c:1336): route all three RX
+ * flows to the trash can, so the firmware neither transmits nor hands the host
+ * anything, then send SSV6XXX_HOST_CMD_PS with dummy = 0 (the
+ * non-SSV_WAKEUP_HOST branch is the one the vendor build compiles - no config
+ * defines it).
+ *
+ * Two callers, which differ only in what follows it: interface_reset() (the
+ * firmware is wedged and gets a PMU pulse next) and system suspend (the host is
+ * going away, so the card is put in power save first). Callers serialise it
+ * against the two SDIO stages, drain_mutex then rx_mutex, as interface_reset()
+ * does: the PS command must not land between two frames of a TX drain - which
+ * holds the host for its whole round - nor in the middle of an RX batch.
+ */
+static int ssv6xxx_ng_sdio_trigger_pmu(struct ssv6xxx_ng_dev *d)
+{
+	struct cfg_host_cmd *host_cmd = &d->reset_cmd;
+
+	ssv6xxx_ng_write_reg(d, ADR_RX_FLOW_MNG,
+			     M_ENG_MACRX | (M_ENG_TRASH_CAN << 4));
+	ssv6xxx_ng_write_reg(d, ADR_RX_FLOW_DATA,
+			     M_ENG_MACRX | (M_ENG_TRASH_CAN << 4));
+	ssv6xxx_ng_write_reg(d, ADR_RX_FLOW_CTRL,
+			     M_ENG_MACRX | (M_ENG_TRASH_CAN << 4));
+
+	/*
+	 * The command lives in the device struct, not on the stack: bus_write()
+	 * hands the buffer to the DMA and a stack object is not guaranteed to
+	 * be physically contiguous (CONFIG_VMAP_STACK).
+	 */
+	memset(host_cmd, 0, sizeof(*host_cmd));
+	host_cmd->c_type = HOST_CMD;
+	host_cmd->h_cmd = (u8)SSV6XXX_HOST_CMD_PS;
+	host_cmd->len = sizeof(*host_cmd);
+
+	return ssv6xxx_ng_bus_write(d, host_cmd, sizeof(*host_cmd));
+}
+
+/*
  * Vendor `interface_reset` (ssv6xxx_sdio_reset(), hwif/sdio/sdio.c:1386):
  * ported verbatim. Two steps, in this order:
  *
  *  1. ssv6xxx_sdio_trigger_pmu(): route all three RX flows to the trash can
  *     (the wedged firmware must process nothing while it is being reset) and
- *     send SSV6XXX_HOST_CMD_PS with dummy = 0 (the non-SSV_WAKEUP_HOST branch
- *     is the one the vendor build compiles - no config defines it);
+ *     send SSV6XXX_HOST_CMD_PS with dummy = 0;
  *  2. ssv6xxx_do_sdio_wakeup(): the PMU pulse, 0x01 - 10 ms - 0x00.
  *
  * The earlier revision did only step 2: a deviation from the vendor exactly
@@ -703,7 +740,6 @@ static int ssv6xxx_ng_sdio_pmu_wakeup(struct sdio_func *func)
  */
 void ssv6xxx_ng_interface_reset(struct ssv6xxx_ng_dev *d)
 {
-	struct cfg_host_cmd *host_cmd = &d->reset_cmd;
 	int err;
 
 	/*
@@ -729,25 +765,8 @@ void ssv6xxx_ng_interface_reset(struct ssv6xxx_ng_dev *d)
 	d->int_mask_written_valid = false;
 	mutex_unlock(&d->hci_mutex);
 
-	/* Step 1a: the RX flows to the trash can (vendor trigger_pmu). */
-	ssv6xxx_ng_write_reg(d, ADR_RX_FLOW_MNG,
-			     M_ENG_MACRX | (M_ENG_TRASH_CAN << 4));
-	ssv6xxx_ng_write_reg(d, ADR_RX_FLOW_DATA,
-			     M_ENG_MACRX | (M_ENG_TRASH_CAN << 4));
-	ssv6xxx_ng_write_reg(d, ADR_RX_FLOW_CTRL,
-			     M_ENG_MACRX | (M_ENG_TRASH_CAN << 4));
-
-	/*
-	 * Step 1b: the PS command, dummy = 0 (vendor trigger_pmu). The command
-	 * lives in the device struct, not on the stack: bus_write() hands the
-	 * buffer to the DMA and a stack object is not guaranteed to be
-	 * physically contiguous (CONFIG_VMAP_STACK).
-	 */
-	memset(host_cmd, 0, sizeof(*host_cmd));
-	host_cmd->c_type = HOST_CMD;
-	host_cmd->h_cmd = (u8)SSV6XXX_HOST_CMD_PS;
-	host_cmd->len = sizeof(*host_cmd);
-	err = ssv6xxx_ng_bus_write(d, host_cmd, sizeof(*host_cmd));
+	/* Step 1: the RX flows to the trash can, then the PS command. */
+	err = ssv6xxx_ng_sdio_trigger_pmu(d);
 	if (err)
 		dev_err(d->dev, "ssv6xxx_ng: reset: PS command failed %d\n",
 			err);
@@ -919,10 +938,13 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 	func->card->quirks |= MMC_QUIRK_LENIENT_FN0;
 	func->card->quirks |= MMC_QUIRK_BLKSZ_FOR_BYTE_MODE;
 
-#ifdef CONFIG_PM
 	/*
-	 * Vendor probe: ssv6xxx_do_sdio_wakeup() under CONFIG_PM, after the
-	 * quirks and before ssv6xxx_sdio_power_on() enables the function.
+	 * Vendor probe: ssv6xxx_do_sdio_wakeup(), after the quirks and before
+	 * ssv6xxx_sdio_power_on() enables the function. Unconditional here:
+	 * the vendor compiles that call only under CONFIG_PM because its PM
+	 * block happens to live there, but the pulse is a chip wakeup on
+	 * REG_PMU_WAKEUP and interface_reset() sends the same one regardless
+	 * of the kernel configuration (ssv6xxx_ng_sdio_reset(), below).
 	 */
 	ret = ssv6xxx_ng_sdio_pmu_wakeup(func);
 	if (ret)
@@ -930,7 +952,6 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 			 ret);
 	else
 		dev_dbg(d->dev, "ssv6xxx_ng: probe: PMU wakeup sent\n");
-#endif
 
 	sdio_claim_host(func);
 	ret = sdio_enable_func(func);
@@ -1287,6 +1308,121 @@ static void ssv6xxx_ng_remove(struct sdio_func *func)
 	dev_dbg(&func->dev, "ssv6xxx_ng: remove: done\n");
 }
 
+#ifdef CONFIG_PM
+/*
+ * System suspend/resume, vendor ssv6xxx_sdio_suspend()/resume()
+ * (hwif/sdio/sdio.c:1367, :1459) reduced to what this driver needs.
+ *
+ * mac80211 hands the device over in a known state: with no WoWLAN support
+ * (todo.md) cfg80211 leaves every interface and __ieee80211_suspend() calls
+ * ->stop(), so by the time this runs the HCI is stopped, the SDIO IRQ is
+ * released and every work item is cancelled - the bus is ours alone. On
+ * resume ieee80211_reconfig() calls ->start() again, which re-runs init_mac()
+ * and re-downloads the firmware, so nothing has to be rebuilt here.
+ *
+ * Two deliberate deviations, both about not failing the system suspend for a
+ * reason that is not the chip's: the vendor pokes the SDIO clock down/up around
+ * the suspend (host->ios.clock belongs to the mmc stack, see bus_clock()), and
+ * it returns -EINVAL when the host does not advertise MMC_PM_KEEP_POWER - a
+ * device-tree property (`keep-power-in-suspend`, drivers/mmc/core/host.c:374),
+ * and a failed ->suspend aborts the whole system suspend. Here the capability
+ * is reported and the suspend proceeds; the resume path then says what state
+ * the chip is in.
+ */
+static int __maybe_unused ssv6xxx_ng_sdio_suspend(struct device *dev)
+{
+	struct sdio_func *func = dev_to_sdio_func(dev);
+	struct ssv6xxx_ng_dev *d = sdio_get_drvdata(func);
+	mmc_pm_flag_t caps;
+	int ret;
+
+	if (!d)
+		return 0;
+
+	caps = sdio_get_host_pm_caps(func);
+	dev_dbg(d->dev, "ssv6xxx_ng: pm: suspend, host PM caps 0x%x\n", caps);
+
+	/* Step 1: tell the firmware the host is going away. */
+	mutex_lock(&d->tx.drain_mutex);
+	mutex_lock(&d->rx_mutex);
+	ret = ssv6xxx_ng_sdio_trigger_pmu(d);
+	mutex_unlock(&d->rx_mutex);
+	mutex_unlock(&d->tx.drain_mutex);
+	if (ret)
+		dev_err(d->dev, "ssv6xxx_ng: pm: suspend: PS command failed "
+			"%d\n", ret);
+
+	/*
+	 * Step 2: keep the card powered. Without the capability the host cuts
+	 * the card off and the chip loses the firmware it was running, so the
+	 * ->start() that follows the resume rebuilds it from scratch. The
+	 * mismatch is a device-tree one, and it is reported as such.
+	 */
+	d->pm_keep_power = !!(caps & MMC_PM_KEEP_POWER);
+	if (!d->pm_keep_power) {
+		dev_warn(d->dev, "ssv6xxx_ng: pm: host cannot keep the card "
+			 "powered (no MMC_PM_KEEP_POWER, DT "
+			 "keep-power-in-suspend); the chip is reset and "
+			 "->start() re-initialises it on resume\n");
+		return 0;
+	}
+
+	ret = sdio_set_host_pm_flags(func, MMC_PM_KEEP_POWER);
+	if (ret) {
+		d->pm_keep_power = false;
+		dev_err(d->dev, "ssv6xxx_ng: pm: suspend: keep-power flag "
+			"refused %d\n", ret);
+		return 0;
+	}
+
+	dev_dbg(d->dev, "ssv6xxx_ng: pm: suspended, card powered\n");
+
+	return 0;
+}
+
+/*
+ * Vendor ssv6xxx_sdio_resume(): ssv6xxx_do_sdio_wakeup() and the clock back up.
+ * The wakeup pulse is the whole job here - the HCI is not running (->stop took
+ * it down) and the MAC state the firmware needs is rebuilt by the ->start() that
+ * ieee80211_reconfig() runs right after this returns.
+ */
+static int __maybe_unused ssv6xxx_ng_sdio_resume(struct device *dev)
+{
+	struct sdio_func *func = dev_to_sdio_func(dev);
+	struct ssv6xxx_ng_dev *d = sdio_get_drvdata(func);
+	int ret;
+
+	if (!d)
+		return 0;
+
+	if (!d->pm_keep_power)
+		dev_warn(d->dev, "ssv6xxx_ng: pm: resuming after a power cut, "
+			 "the firmware is gone and ->start() reloads it\n");
+
+	mutex_lock(&d->tx.drain_mutex);
+	mutex_lock(&d->rx_mutex);
+	ret = ssv6xxx_ng_sdio_pmu_wakeup(func);
+	mutex_unlock(&d->rx_mutex);
+	mutex_unlock(&d->tx.drain_mutex);
+	if (ret) {
+		dev_err(d->dev, "ssv6xxx_ng: pm: resume: PMU wakeup failed "
+			"%d\n", ret);
+		/*
+		 * Not a resume failure: the chip is either awake or the bus is
+		 * gone, and ->start() is where a gone bus has to be reported.
+		 */
+		return 0;
+	}
+
+	dev_dbg(d->dev, "ssv6xxx_ng: pm: resumed, PMU wakeup sent\n");
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(ssv6xxx_ng_pm_ops, ssv6xxx_ng_sdio_suspend,
+				ssv6xxx_ng_sdio_resume);
+#endif /* CONFIG_PM */
+
 static const struct sdio_device_id ssv6xxx_ng_sdio_ids[] = {
 	{ SDIO_DEVICE(SSV6XXX_NG_SDIO_VENDOR_ID, SSV6XXX_NG_SDIO_DEVICE_ID) },
 	{ },
@@ -1298,6 +1434,11 @@ static struct sdio_driver ssv6xxx_ng_sdio_driver = {
 	.remove = ssv6xxx_ng_remove,
 	.name = SSV6XXX_NG_DRV_NAME,
 	.id_table = ssv6xxx_ng_sdio_ids,
+#ifdef CONFIG_PM
+	.drv = {
+		.pm = &ssv6xxx_ng_pm_ops,
+	},
+#endif
 };
 
 int ssv6xxx_ng_sdio_register(void)

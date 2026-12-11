@@ -895,7 +895,8 @@ static void ssv6xxx_ng_stop(struct ieee80211_hw *hw, bool suspend)
 
 	mutex_lock(&d->lock);
 
-	dev_dbg(d->dev, "ssv6xxx_ng: ifdown: stop\n");
+	dev_dbg(d->dev, "ssv6xxx_ng: ifdown: stop%s\n",
+		suspend ? " (system suspend)" : "");
 
 	ssv6xxx_ng_mac_teardown(d, false);
 

@@ -282,7 +282,11 @@ Not done, and why:
   crypto here; received CCMP/TKIP data frames are hardware-decrypted
   (spec.md §5.8).
 * The Rockchip `generic-wlan` power shim and its carddetect/power sequencing.
-* SDIO suspend/resume and WoWLAN.
+* WoWLAN: the driver keeps the card powered across suspend and wakes it with the
+  PMU pulse, but advertises no wake sources, so cfg80211 takes the interface
+  down for the whole suspend (spec.md §2.5). Also missing: `->shutdown` (vendor
+  `ssv6xxx_sdio_shutdown()`, AML-only) and recovery when the mmc core does not
+  re-enumerate a card whose host could not keep it powered.
 
 ## Register/table coverage not ported
 
@@ -628,6 +632,11 @@ To revisit only with a different design, in this order:
    announcement armed (the vendor-diff hunt above) — if the doze is
    eliminated at the source, there is nothing to recover from.
 * Real TX power calibration: the efuse `tx_power_index_1/2` offsets and the
-  `tx_gain_gn`/`tx_gain_b` indices are applied exactly as the vendor does, but
-  no per-rate/per-channel power table is exposed through `cfg80211`, so
-  `iw dev wlan0 set txpower` does not do anything.
+  `tx_gain_gn`/`tx_gain_b` indices are applied exactly as the vendor does, the
+  declared EIRP is a datasheet estimate (`tx_max_eirp_dbm`, 18 dBm) and
+  `iw dev wlan0 set txpower` now reaches the hardware: `->config` acts on
+  `IEEE80211_CONF_CHANGE_POWER` and `ssv6xxx_ng_apply_tx_power()` maps dBm onto
+  the vendor's 15-row gain table (14 steps, 0.5 dB each, so 7 dB of range below
+  the anchor). What is still missing is a *measured* anchor and any per-rate or
+  per-channel power table: the mapping assumes level 0 really radiates
+  `tx_max_eirp_dbm`, which has never been measured on this module.

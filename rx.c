@@ -93,6 +93,14 @@ struct ssv6xxx_ng_sta *ssv6xxx_ng_find_sta(struct ssv6xxx_ng_dev *d,
  * run of `module ssv6xxx_ng +p` shows which events the firmware actually
  * sends. The two shapes follow regs/ssv6200_common.h, where USE_CMD_RESP
  * shifts the first entries.
+ *
+ * SOC_EVT_NOA is not decoded: regs/ssv6200_common.h:274 puts it inside a
+ * CONFIG_P2P_NOA block that this build does not define, so the value does not
+ * exist here. Defining it would shift SOC_EVT_USER_END and every later entry by
+ * one, i.e. mis-decode and mis-dispatch RESET_HOST/WATCHDOG_TRIGGER, which are
+ * handled by value below. A firmware built with CONFIG_P2P_NOA reports NOA as 5,
+ * the number SOC_EVT_USER_END has here, so the id alone cannot tell them apart -
+ * hence the raw id in the log line and `unknown` rather than a guess.
  */
 static const char *ssv6xxx_ng_host_event_name(u32 event)
 {
@@ -116,10 +124,6 @@ static const char *ssv6xxx_ng_host_event_name(u32 event)
 		return "RC_AMPDU_REPORT";
 	case SOC_EVT_LOG:
 		return "LOG";
-#ifdef CONFIG_P2P_NOA
-	case SOC_EVT_NOA:
-		return "NOA";
-#endif
 	case SOC_EVT_USER_END:
 		return "USER_END";
 	case SOC_EVT_SDIO_TEST_COMMAND:

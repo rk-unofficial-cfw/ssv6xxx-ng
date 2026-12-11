@@ -774,6 +774,16 @@ struct ssv6xxx_ng_dev {
 	 * instead of poking the radio between two channels.
 	 */
 	bool scanning;
+#ifdef CONFIG_PM
+	/*
+	 * Whether the SDIO host kept the card powered across the last system
+	 * suspend, i.e. whether MMC_PM_KEEP_POWER was advertised and accepted
+	 * (sdio.c, ssv6xxx_ng_sdio_suspend()). When it was not, the chip was
+	 * reset and the ->start() that follows the resume rebuilds everything,
+	 * because the firmware it was running is gone.
+	 */
+	bool pm_keep_power;
+#endif
 #ifdef CONFIG_DEBUG_FS
 	/*
 	 * The stats file, removed explicitly in mac80211_unregister() before
