@@ -981,6 +981,7 @@ unsigned int ssv6xxx_ng_crystal_type(void);
 unsigned int ssv6xxx_ng_tx_id_threshold(void);
 unsigned int ssv6xxx_ng_max_aggr_num(void);
 unsigned int ssv6xxx_ng_tx_burst_pages(void);
+bool ssv6xxx_ng_regs_trace(void);
 void ssv6xxx_ng_rx_queue(struct ssv6xxx_ng_dev *d);
 unsigned int ssv6xxx_ng_volt_regulator(void);
 unsigned int ssv6xxx_ng_def_chan(unsigned int def);

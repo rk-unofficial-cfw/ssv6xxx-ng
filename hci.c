@@ -582,9 +582,16 @@ static void ssv6xxx_ng_hci_do_tx(struct ssv6xxx_ng_dev *d)
 
 	mutex_unlock(&d->tx.drain_mutex);
 
+	/*
+	 * One line per drain round, and rounds run back to back while a
+	 * stream is offered (hci_rounds counts them). Ratelimited so the
+	 * trace costs a jiffies compare per round instead of one printk:
+	 * the console printer cannot keep up with a per-round line rate.
+	 */
 	if (tx_count)
-		dev_dbg(d->dev, "ssv6xxx_ng: hci: %d frames handed to sdio\n",
-			tx_count);
+		dev_dbg_ratelimited(d->dev,
+				    "ssv6xxx_ng: hci: %d frames handed to sdio\n",
+				    tx_count);
 }
 
 /*

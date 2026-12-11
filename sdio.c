@@ -131,7 +131,14 @@ int ssv6xxx_ng_read_reg(struct ssv6xxx_ng_dev *d, u32 addr, u32 *val)
 	       ((u32)buf[3] << 24);
 
 	SSV6XXX_NG_BUS_OK(d);
-	dev_dbg(d->dev, "reg read 0x%08x = 0x%08x (4)\n", addr, *val);
+	/*
+	 * Per-access trace, gated by the `regs_trace` parameter as well as by
+	 * dynamic debug: this helper is on the frame path whenever the address
+	 * is ADR_SYSTEM_INFORMATION_REG, which the RX drain reads once per
+	 * received frame plus once per pass (spec.md §5.1, §8.3).
+	 */
+	if (ssv6xxx_ng_regs_trace())
+		dev_dbg(d->dev, "reg read 0x%08x = 0x%08x (4)\n", addr, *val);
 
 	return 0;
 }
@@ -157,7 +164,8 @@ int ssv6xxx_ng_write_reg(struct ssv6xxx_ng_dev *d, u32 addr, u32 val)
 	}
 
 	SSV6XXX_NG_BUS_OK(d);
-	dev_dbg(d->dev, "reg write 0x%08x = 0x%08x (8)\n", addr, val);
+	if (ssv6xxx_ng_regs_trace())
+		dev_dbg(d->dev, "reg write 0x%08x = 0x%08x (8)\n", addr, val);
 
 	return 0;
 }

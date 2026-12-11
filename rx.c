@@ -718,8 +718,17 @@ void ssv6xxx_ng_rx_work(struct work_struct *work)
 		 * one logical step, taken together.
 		 */
 		if (!staged) {
-			dev_dbg(d->dev, "ssv6xxx_ng: rx: nothing pending "
-				"(%d, %u)\n", ret, staged);
+			/*
+			 * One line per drain pass, and passes are kicked by
+			 * the ISR back to back while frames arrive: each is a
+			 * printk, i.e. ring buffer plus console printer, on
+			 * the workqueue that also reads the bus. Ratelimited
+			 * so an empty pass costs a jiffies compare: the first
+			 * pass of a burst still shows the gate cleared, and
+			 * isr_rx/rx_frames account for the rest.
+			 */
+			dev_dbg_ratelimited(d->dev, "ssv6xxx_ng: rx: nothing "
+					    "pending (%d, %u)\n", ret, staged);
 			break;
 		}
 		/*

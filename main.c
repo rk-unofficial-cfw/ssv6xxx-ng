@@ -162,6 +162,34 @@ module_param_named(tx_burst_pages, tx_burst_pages, uint, 0444);
 MODULE_PARM_DESC(tx_burst_pages,
 	"Max firmware pages handed to the chip per TX drain round (0 = unlimited, default 64 = one max-size aggregate)");
 
+/*
+ * Trace of the register window: `read_reg()`/`write_reg()` log address, value
+ * and size for every successful access when this is on *and* dynamic debug is
+ * enabled for the module. Off by default, and not because the rule in
+ * spec.md §1.8 ("every register access logs") was dropped: one access is on
+ * the frame path. The RX drain takes its gate+length snapshot from
+ * ADR_SYSTEM_INFORMATION_REG (`rx_peek_status()`, one register read per
+ * received frame plus one per drain pass, spec.md §5.1), so this trace alone
+ * produces ~2900 lines/s at 30 Mbit/s - more than every other callsite in the
+ * driver together, and each line is a printk on the workqueue that also reads
+ * the bus (spec.md §8.3: the whole module at once costs 33 -> 3.7 Mbit/s).
+ * With the parameter off, `+p` on the module stays usable during traffic and
+ * the register trace is one sysfs write away for bring-up and for a stalled
+ * drain, where the access rate is low and the sequence is the evidence.
+ *
+ * Writable (0644) on purpose: unlike the thresholds above, flipping it while
+ * the interface is up is the point - a reproducer does not reload the module.
+ */
+static bool regs_trace;
+module_param_named(regs_trace, regs_trace, bool, 0644);
+MODULE_PARM_DESC(regs_trace,
+	"Log every register-window read/write (address, value, size) at debug level (default 0: one access per received frame, see spec.md §8.3)");
+
+bool ssv6xxx_ng_regs_trace(void)
+{
+	return regs_trace;
+}
+
 const char *ssv6xxx_ng_firmware_name(void)
 {
 	if (!firmware_name || !*firmware_name)

@@ -202,6 +202,7 @@ describes.
 | `tx_burst_pages` | uint | 64 | page budget of a single HCI drain round (0 = unlimited, vendor behaviour). The 2025-11 bidir wedge showed the firmware dying when the drain handed it 2-3 back-to-back ~16 KB aggregates (63 pages each on the 126-page pool). The default caps one round at one max-size aggregate; the remainder waits for the next RESOURCE_LOW/enqueue kick |
 | `ampdu` | bool | **true** | A-MPDU TX aggregation and RX BA session; `0` gives no caps (`SSV6200_HW_CAP_AMPDU_TX` **and** `SSV6200_HW_CAP_AMPDU_RX`), no `AMPDU_AGGREGATION`, no sessions in either direction and no delayed work — the driver behaves exactly as before the A-MPDU port. Validated on hardware: aggregates on air, BlockAcks processed, window draining, DHCP completing. **With `0` an aggregating AP still aggregates**: the A-MPDU parameters are part of the association's HT capabilities and mac80211 sends them regardless of the flag, so the peer has no way to learn that this end has no BA agreement; it keeps sending A-MPDUs, the hardware ACKs only the first subframe and the rest is lost (measured 2026-12 on an RK322x: RX ≈1 Mbit/s in 128 KB bursts with whole seconds of no progress, against tens of Mbit/s with `ampdu=1`). The parameter is therefore a **TX-side** A/B knob; a real "no aggregation" receive mode would have to drop 11n from the association (todo.md) |
 | `hw_decrypt` | bool | **true** | Hardware decryption of received data frames (CCMP/TKIP, §5.8); `0` gives the pre-offload behaviour (mac80211 software crypto both ways): no `SSV6200_HW_CAP_SECURITY`, no `WSID_OP` host commands, `ADR_RX_FLOW_DATA` without the security engine |
+| `regs_trace` | bool | **false** | per-access trace of the register window: `read_reg()`/`write_reg()` log address, value and size at debug level. Writable at runtime (`0644`), unlike the knobs above: it is meant to be flipped with one `echo` mid-session. Off by default because **one of those accesses is on the frame path** — the RX drain reads `ADR_SYSTEM_INFORMATION_REG` (`rx_peek_status()`) once per received frame plus once per drain pass (§5.1, 54 132 snapshots in one measured session) — so this single line rate is what turns dynamic debug into a throughput cliff (§8.3: 33 → 3.7 Mbit/s). Enable it for bring-up and for a stalled drain, where the access rate is low and the sequence of addresses *is* the evidence. Failures log at `dev_err_ratelimited` regardless of this parameter |
 
 Fixed at the RK322x vendor values (not knobs): SDIO block size 128, output
 timing 3, ID/page thresholds 63/63/126/126 (the
@@ -1520,8 +1521,15 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
    the firmware image. No bare `printk`; the vendor has 75. The register-window
    accesses (`read_reg()`,
    `write_reg()`) log address, value and length at `dev_dbg` and failures at
-   `dev_err`; they are low-rate (one per register, not per frame), so enabling
-   the module does not flood dmesg. The high-rate paths stay quiet by design:
+   `dev_err`; they are low-rate except for one: the RX snapshot register
+   (`ADR_SYSTEM_INFORMATION_REG`, `reg read 0xc000081c`) is read once per
+   received frame plus once per drain pass (§5.1), so that single call site is
+   the highest line rate in the driver and the reason enabling the whole module
+   during traffic costs throughput (§8.3). The success trace was therefore put
+   behind the `regs_trace` parameter (§3): off by default, so `+p` on the module
+   stays usable during traffic, on for bring-up and for a stalled drain, where
+   the access rate is low and the address/value sequence is the evidence.
+   Failures are not gated by it. The high-rate paths stay quiet by design:
    the RX drain's per-frame Fn1 byte accesses (`ssv6xxx_ng_sdio_readb()` /
    `sdio_writeb()`) log only failures, and `write_zero_block()` logs one line
    per block instead of one per word. Failure lines on the paths that repeat
@@ -1530,9 +1538,15 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
    rejects every frame would bury, under one line per attempt, the
    phase-level line that names the failing step, and neither message loses
    information because `bus_err_streak`/`frame_err_tx` count what the log
-   drops. Deliberately *not* ratelimited is the stall probe's sample series
-   (§5.3): it is already capped at `SSV6XXX_NG_STALL_PROBES` lines per stall
-   and those lines are the decisive dump.
+   drops. Steady-state trace lines — one per aggregate (`sent aggregate`,
+   `mark … SENT`, `BA ssn`), one per drain round (`hci: … frames handed to
+   sdio`) and one per RX drain pass (`rx: nothing pending`) — are
+   `dev_dbg_ratelimited`: with the module's dynamic debug on they are the line
+   rate that decides the throughput (§8.3), and their totals live in the
+   debugfs counters. Deliberately *not* ratelimited is the stall probe's sample
+   series (§5.3): it is already capped at `SSV6XXX_NG_STALL_PROBES` lines per
+   stall and those lines are the decisive dump. Nor is the BA/no-BA outcome:
+   it is what explains an aggregate that was not acknowledged.
 9. **Bounded loops.** Every vendor retry loop that could spin forever
    (`WARN_ON` + `msleep(10000)`, unbounded MAC reset poll) is a bounded loop
    with a `dev_err` and an error return: MAC reset 10 000 reads, channel
@@ -1954,15 +1968,17 @@ ordered-workqueue two-stage RX refactor):
 
 ### 8.1 Reading the A-MPDU logs
 
-`ampdu=1` (the default) logs every state transition at `dev_dbg`, one line each:
+`ampdu=1` (the default) logs every state transition at `dev_dbg`, one line
+each — except the three that repeat once per aggregate, which are
+`dev_dbg_ratelimited` (§8.3 says why; the table marks them):
 
 | Line | Means |
 |---|---|
 | `ampdu: ADR_MTX_MISC_EN = 0x…, delimiter CRC auto-check set` | `init_mac()` ran, the hardware validates delimiter CRCs. Absent with `ampdu=0`. |
 | `ampdu: tid N start for <mac>` / `tid N operational for <mac>, buffer 64` | BA session negotiated by mac80211 (triggered by TCP traffic, not by association). |
-| `ampdu: tid N sent aggregate: 8 MPDUs, 11234 bytes, ssn 512..519, window 8/64` | **the aggregation proof**: how many MPDUs went out in one A-MPDU and how full the 64-slot window was. |
-| `ampdu: tid N mark 8 MPDUs SENT (ssn 512..519)` | the aggregate reached SDIO and is now tracked in the window with a timestamp. Absence of this line means `tx_status_done()` never saw the container. |
-| `ampdu: tid N BA ssn 512: 8 MPDUs, 7 acked` | the firmware returned a BlockAck; 7 of 8 MPDUs acked, 1 will be retried. **This is the line that proves TX aggregation works end to end.** |
+| `ampdu: tid N sent aggregate: 8 MPDUs, 11234 bytes, ssn 512..519, window 8/64` | **the aggregation proof**: how many MPDUs went out in one A-MPDU and how full the 64-slot window was. `dev_dbg_ratelimited` (10 lines per 5 s per site): the first aggregates of a burst show the size, the totals come from debugfs `tx_frames`/`hci_rounds` (§7.22). |
+| `ampdu: tid N mark 8 MPDUs SENT (ssn 512..519)` | the aggregate reached SDIO and is now tracked in the window with a timestamp. Absence of this line means `tx_status_done()` never saw the container. Ratelimited like the line above; whether the aggregate is tracked is answered by the BA / no-BA line that follows. |
+| `ampdu: tid N BA ssn 512: 8 MPDUs, 7 acked` | the firmware returned a BlockAck; 7 of 8 MPDUs acked, 1 will be retried. **This is the line that proves TX aggregation works end to end.** Ratelimited: `ba_mpdus`/`ba_acked`/`ba_retry` carry the totals the log drops. |
 | `rx: control frame stype 0x90 (…)` | a block ack reached the host (added for the on-air investigation: without this and without `BA ssn`, no BA is delivered at all). |
 | `ampdu: tid N no BA for 1 MPDUs: asked 17, firmware tried 17/17/17, seq: 8` | the firmware gave up: the rate **we asked for** next to the rates it says it tried, and the sequence numbers it put on air. A `(MISMATCH: chip retries on its own)` marker means the chip is not using the rate mac80211 chose — the only situation in which the vendor `rc_params[]`/`tx_report` machinery would buy something over minstrel_ht. |
 | `ampdu: tid N no BA for 8 MPDUs` | the 800 ms path fired; those MPDUs were re-sent. |
@@ -1979,11 +1995,21 @@ ordered-workqueue two-stage RX refactor):
 | `ampdu: <mac> missed N MPDU reports` | legacy of the (now removed) park mechanism: with nothing parked this line is never emitted. Kept in the table until the machinery is fully pruned. |
 | `ampdu: tid N stop: M MPDUs in A aggregates, P offered but not aggregated, R retries (AR aggregate retries), B BA, D dropped, in flight F` | per-session summary, printed when the TID leaves `OPERATION`. **`A > 0` and `M/A > 1` is the A-MPDU working; `A == 0` with `P > 0` means everything went out as single MPDUs** (look at the `rate … is not aggregatable` lines above it). |
 
-Quick counters:
+The lines that repeat **once per aggregate, once per drain round or once per
+RX drain pass** are `dev_dbg_ratelimited` (10 lines per 5 s per site, kernel
+default): `sent aggregate`, `mark N MPDUs SENT`, `BA ssn`, `hci: N frames
+handed to sdio` and `rx: nothing pending`. They describe steady state, not an
+event, and a per-aggregate printk competes with the workqueue that reads the
+bus (§8.3). Lines that describe an *event* stay unlimited: BA/no-BA per
+aggregate outcome (they fire when there is something to explain), the stall
+probe (§5.3), the per-MPDU BA-walk anomalies and everything on probe/ifup.
+
+Quick counters (the ratelimited lines above are **lower bounds** — for exact
+numbers read the debugfs `stats` file, §7.22):
 
 ```sh
-dmesg | grep -c 'ssv6xxx_ng: ampdu: tid .* sent aggregate'   # aggregates sent
-dmesg | grep -c 'ssv6xxx_ng: ampdu: tid .* BA ssn'           # block acks received
+cat /sys/kernel/debug/ieee80211/phy0/ssv6xxx-ng/stats | grep -E 'tx_frames|hci_rounds|ba_mpdus|ba_acked|ba_retry'
+dmesg | grep -c 'ssv6xxx_ng: ampdu: tid .* BA ssn'           # block acks received (capped)
 dmesg | grep -c 'ssv6xxx_ng: ampdu: .*not aggregatable'      # single-MPDU fallbacks
 dmesg | grep    'ssv6xxx_ng: ampdu: tid .* stop:'            # per-session summary
 dmesg | grep    'ssv6xxx_ng: hci: TX stalled'                # stall probe samples
@@ -2012,7 +2038,8 @@ cycle prints exactly seven lines (`sdio.c`, `efuse.c`, `init.c`, `firmware.c`,
 | `ifdown: done, channel N` | the channel the radio was still tuned to when `->stop` ran |
 
 Everything else needs `echo 'module ssv6xxx_ng +p' > /proc/dynamic_debug/control`:
-register/SRAM/frame traffic, the A-MPDU state machine (§8.1), the stall probe,
+the register window (also needs `regs_trace=1`, §3 — off by default, §8.3),
+SRAM/frame traffic, the A-MPDU state machine (§8.1), the stall probe,
 the per-channel `phy:` lines (one per channel change, so silent by default —
 a scan sweeps 13 of them), the suspend/resume steps of §2.5 (`pm: suspend, host
 PM caps 0x…`, `pm: suspended, card powered`, `pm: resumed, PMU wakeup sent`,
@@ -2024,3 +2051,64 @@ the driver can do are warnings on purpose and show in `dmesg` unasked:
 The dumps are `print_hex_dump_debug()` on purpose: `print_hex_dump()` writes to
 the ring buffer at `KERN_DEBUG` and *does* show up in `dmesg` with dynamic debug
 off.
+
+### 8.3 What logging costs
+
+Dynamic debug on the whole module is not free while traffic runs: measured on
+the target, `iperf3 -R` goes from 33.1 to 3.7 Mbit/s in the same second the
+module's `+p` is applied, and back when it is removed, with the receiver
+sitting flat at 3.1–4.2 Mbit/s per interval.
+
+That shape (a steady plateau, not a decaying curve) is a fixed cost per log
+line being fitted into the frame budget, not radio loss. Two facts produce it:
+
+* `dev_dbg` is a full `printk` (`lib/dynamic_debug.c: __dynamic_dev_dbg()` →
+  `dev_printk_emit()`): formatting, a ring buffer reservation, and handover to
+  the console printer. The vendored 8250 is `nbcon`
+  (`drivers/tty/serial/8250/8250_port.c`), so the write runs on a printer
+  kthread — but at 115200 8N1 that kthread drains 11.5 kB/s, i.e. **~9 ms per
+  110-character line**. When it falls behind, the ring buffer fills and the
+  *emitting* context pays (blocked reservation), which is the workqueue that
+  also reads the bus (§5.1: `rx_work`, and the TX drain on `d->tx_wq`).
+  Time spent there is the SDIO channel idle, and nothing else can use it —
+  the throughput falls until the line rate fits.
+* The line rate under load is dominated by the **register trace**, which one
+  per-access rule puts on the frame path: `reg read 0xc000081c` is emitted by
+  `ssv6xxx_ng_read_reg()` (sdio.c) for the RX snapshot
+  (`ssv6xxx_ng_rx_peek_status()`), and that snapshot runs **once per received
+  frame plus once per drain pass** (§5.1: 54 132 snapshots in one measured
+  session). At 30 Mbit/s that is ~2900 lines/s from this call site alone —
+  more than everything else together. Then, per aggregate and per round, one
+  `sent aggregate`/`mark … SENT`/`BA ssn` (now `dev_dbg_ratelimited`, §8.1),
+  one `hci: … frames handed to sdio`, one `rx: nothing pending`. That is why
+  the register trace sits behind `regs_trace` (§3) and is **off by default**:
+  with it on, the whole register window is traced — bring-up and a stalled
+  drain, where the access rate is low and the sequence of addresses and values
+  is the evidence; with it off, `+p` on the module during a traffic run pays
+  only for the ratelimited lines above. Per-callsite silencing is still
+  available for a one-off (`echo 'file sdio.c line 141 -p'` silences the read
+  trace and leaves the writes traced).
+
+Measuring it, in this order — each step separates the transport from the
+driver:
+
+```sh
+cat /proc/sys/kernel/printk          # 4th field: console level 7/8 = DEBUG on the UART
+cat /sys/module/ssv6xxx_ng/parameters/regs_trace   # 0 = register trace off (§3)
+dmesg -n 1                           # console muted, ring buffer untouched
+# rerun iperf3 with dynamic debug still ON
+dmesg | wc -l                        # lines produced, minus the baseline
+dmesg | grep -c 'rx: nothing pending\|frames handed to sdio'
+```
+
+Throughput back to ~30 Mbit/s with the console muted means the cost is the
+console transport, not the driver's own accounting; still ~4 Mbit/s means the
+line rate itself is too high and the offending site has to be ratelimited,
+grouped or moved to a tracepoint. With `regs_trace=0` the register trace is out
+of the count entirely, so a residual flood is one of the ratelimited sites
+(bump it back on to confirm the parameter is what moved).
+
+Consequences for use: enable debug at `func`/`file` granularity, not
+module-wide, while traffic runs
+(`echo 'module ssv6xxx_ng file main.c +p' > /proc/dynamic_debug/control`), and
+keep `+p` on the whole module for probe/ifup work where nothing streams.

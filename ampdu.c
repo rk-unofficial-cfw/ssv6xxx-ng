@@ -805,11 +805,19 @@ static u32 ssv6xxx_ng_ampdu_flush_early(struct ssv6xxx_ng_dev *d,
 						   d->tx.hw_txqid[tid->ac],
 						   false);
 
-		dev_dbg(d->dev, "ssv6xxx_ng: ampdu: tid %u sent aggregate: %u "
-			"MPDUs, %u bytes, ssn %u..%u, window %u/%u\n",
-			tid->tidno, aggr_num, head->len, hdr->first_sn,
-			hdr->ssn[hdr->mpdu_num - 1], tid->aggr_pkt_num,
-			SSV6XXX_NG_BA_WINDOW);
+		/*
+		 * One line per aggregate, i.e. per drain round under load:
+		 * ratelimited, since the console printer cannot absorb a
+		 * per-aggregate line rate and the printk blocks the drain
+		 * that keeps the bus busy. The first aggregates of a burst
+		 * still show the size and the window occupancy.
+		 */
+		dev_dbg_ratelimited(d->dev, "ssv6xxx_ng: ampdu: tid %u sent "
+				    "aggregate: %u MPDUs, %u bytes, ssn %u..%u, "
+				    "window %u/%u\n",
+				    tid->tidno, aggr_num, head->len, hdr->first_sn,
+				    hdr->ssn[hdr->mpdu_num - 1], tid->aggr_pkt_num,
+				    SSV6XXX_NG_BA_WINDOW);
 
 		ssv6xxx_ng_ampdu_send(d, head, SSV6XXX_NG_HCI_TAIL_NO_FC);
 		flushed++;
@@ -1169,11 +1177,13 @@ void ssv6xxx_ng_ampdu_sent(struct ssv6xxx_ng_dev *d, struct sk_buff *ampdu)
 	 * This runs from the HCI drain, i.e. on the frame that just reached
 	 * SDIO. Trace it: "NO BA ... in state 1" means this never ran for that
 	 * aggregate, which is a different bug from "the peer did not answer".
+	 * One line per aggregate on the drain path, so ratelimited: the state
+	 * itself is readable from the following BA / no-BA lines.
 	 */
-	dev_dbg(d->dev, "ssv6xxx_ng: ampdu: tid %u mark %u MPDUs SENT "
-		"(ssn %u..%u)\n", tid->tidno, hdr->mpdu_num,
-		hdr->mpdu_num ? hdr->ssn[0] : 0,
-		hdr->mpdu_num ? hdr->ssn[hdr->mpdu_num - 1] : 0);
+	dev_dbg_ratelimited(d->dev, "ssv6xxx_ng: ampdu: tid %u mark %u MPDUs "
+			    "SENT (ssn %u..%u)\n", tid->tidno, hdr->mpdu_num,
+			    hdr->mpdu_num ? hdr->ssn[0] : 0,
+			    hdr->mpdu_num ? hdr->ssn[hdr->mpdu_num - 1] : 0);
 
 	for (i = 0; i < hdr->mpdu_num; i++) {
 		u16 ssn = hdr->ssn[i];
@@ -1491,8 +1501,13 @@ void ssv6xxx_ng_ampdu_ba_handler(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 	SSV6XXX_NG_STAT_ADD(d, ba_mpdus, aggr_num);
 	SSV6XXX_NG_STAT_ADD(d, ba_acked, acked);
 
-	dev_dbg(d->dev, "ssv6xxx_ng: ampdu: tid %u BA ssn %u: %u MPDUs, %u "
-		"acked\n", tid_no, ssn, aggr_num, acked);
+	/*
+	 * One line per BlockAck received, i.e. per aggregate acknowledged on
+	 * the TX path: ratelimited. ba_mpdus/ba_acked/ba_retry in debugfs
+	 * carry the totals the log drops.
+	 */
+	dev_dbg_ratelimited(d->dev, "ssv6xxx_ng: ampdu: tid %u BA ssn %u: %u "
+			    "MPDUs, %u acked\n", tid_no, ssn, aggr_num, acked);
 
 	ssv6xxx_ng_ampdu_postprocess(d, tid, false);
 
