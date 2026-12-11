@@ -54,30 +54,6 @@ static void ssv6xxx_ng_hci_irq_register(struct ssv6xxx_ng_dev *d, u32 irq_mask)
 	mutex_unlock(&d->hci_mutex);
 }
 
-/*
- * Rewrite the Fn1 mask from d->int_mask unconditionally, cache included.
- *
- * Used by the RX gap check (rx.c): when the card's register no longer holds
- * what was written - the firmware is known to reset Fn1 registers on its own,
- * which is why hci_start() and interface_reset() invalidate the cache - the
- * cached write would be skipped forever and INT_RX would never assert again.
- * Clearing the cache first is what makes the write happen; the value itself
- * comes from int_mask like every other mask write.
- */
-void ssv6xxx_ng_hci_irq_resync(struct ssv6xxx_ng_dev *d)
-{
-	unsigned long flags;
-	u32 regval;
-
-	mutex_lock(&d->hci_mutex);
-	d->int_mask_written_valid = false;
-	spin_lock_irqsave(&d->int_lock, flags);
-	regval = d->int_mask;
-	spin_unlock_irqrestore(&d->int_lock, flags);
-	ssv6xxx_ng_hci_irq_setmask(d, regval);
-	mutex_unlock(&d->hci_mutex);
-}
-
 /* ------------------------------------------------------------------------ */
 /* Queue plumbing                                                           */
 /* ------------------------------------------------------------------------ */

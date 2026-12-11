@@ -523,35 +523,6 @@ int ssv6xxx_ng_irq_getstatus(struct ssv6xxx_ng_dev *d, u8 *status)
 	return ssv6xxx_ng_sdio_readb(d, SSV6XXX_NG_REG_INT_STATUS, status);
 }
 
-/*
- * Read the Fn1 interrupt mask back. The driver only ever writes it (and skips
- * idempotent writes), so this is the one way to find out whether the card still
- * holds what was written - see the RX gap check in rx.c.
- */
-int ssv6xxx_ng_irq_getmask(struct ssv6xxx_ng_dev *d, u8 *mask)
-{
-	return ssv6xxx_ng_sdio_readb(d, SSV6XXX_NG_REG_INT_MASK, mask);
-}
-
-int ssv6xxx_ng_card_pkt_len(struct ssv6xxx_ng_dev *d, u16 *len)
-{
-	struct sdio_func *func = d->func;
-	u8 lo = 0, hi = 0;
-	int ret;
-
-	sdio_claim_host(func);
-	lo = sdio_readb(func, SSV6XXX_NG_REG_CARD_PKT_LEN_0, &ret);
-	if (!ret)
-		hi = sdio_readb(func, SSV6XXX_NG_REG_CARD_PKT_LEN_1, &ret);
-	sdio_release_host(func);
-
-	if (ret)
-		return ret;
-
-	*len = (u16)lo | ((u16)hi << 8);
-	return 0;
-}
-
 int ssv6xxx_ng_irq_trigger(struct ssv6xxx_ng_dev *d)
 {
 	return ssv6xxx_ng_sdio_writeb(d, SSV6XXX_NG_REG_INT_TRIGGER, 0x2);
@@ -739,53 +710,16 @@ void ssv6xxx_ng_interface_reset(struct ssv6xxx_ng_dev *d)
 /* ------------------------------------------------------------------------ */
 
 /*
- * The vendor pokes host->ios.clock and calls host->ops->set_ios() directly.
- * That is still what an out-of-tree driver has to do to keep the card at
- * 25 MHz during the download; the value is clamped to the host's range and
- * sanity-checked against what the host reports afterwards.
+ * The driver never sets the SDIO bus clock. The vendor pokes host->ios.clock
+ * and calls host->ops->set_ios() directly to run at 25 MHz during the firmware
+ * download and 50 MHz afterwards; that bypasses the mmc core's ios
+ * bookkeeping (bus timing, drive strength, re-tuning, the host's own clock
+ * limits), so the clock belongs to the SDIO stack - DT `max-frequency` and the
+ * mmc host configuration - and is only read back here for the log.
  */
-/*
- * The vendor pokes host->ios.clock and calls host->ops->set_ios() directly.
- * That is still the only way an out-of-tree driver can keep the card at
- * 25 MHz across the firmware download; the value is clamped to the host's
- * range.
- */
-static void ssv6xxx_ng_clock_apply(struct sdio_func *func, u32 hz)
+u32 ssv6xxx_ng_bus_clock(struct ssv6xxx_ng_dev *d)
 {
-	struct mmc_host *host = func->card->host;
-
-	if (hz < host->f_min)
-		hz = host->f_min;
-	else if (host->f_max && hz > host->f_max)
-		hz = host->f_max;
-
-	if (host->ios.clock == hz)
-		return;
-
-	sdio_claim_host(func);
-	host->ios.clock = hz;
-	host->ops->set_ios(host, &host->ios);
-	sdio_release_host(func);
-
-	msleep(20);
-}
-
-void ssv6xxx_ng_clock_set(struct ssv6xxx_ng_dev *d, u32 hz)
-{
-	dev_dbg(d->dev, "ssv6xxx_ng: sdio init: clock %u -> %u Hz\n",
-		d->func->card->host->ios.clock, hz);
-	ssv6xxx_ng_clock_apply(d->func, hz);
-}
-
-/* Variant for the probe error paths, where the device struct may be gone. */
-void ssv6xxx_ng_clock_set_detached(struct sdio_func *func, u32 hz)
-{
-	ssv6xxx_ng_clock_apply(func, hz);
-}
-
-void ssv6xxx_ng_clock_up(struct ssv6xxx_ng_dev *d)
-{
-	ssv6xxx_ng_clock_set(d, SSV6XXX_NG_CLOCK_HIGH);
+	return d->func->card->host->ios.clock;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -881,7 +815,8 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 {
 	struct ssv6xxx_ng_dev *d;
 	struct ieee80211_hw *hw;
-	unsigned int saved_clock;
+	unsigned int crystal;
+	u32 tx_power;
 	int ret;
 
 	dev_dbg(&func->dev, "ssv6xxx_ng: probe: vendor 0x%04x device 0x%04x "
@@ -922,13 +857,6 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 	SET_IEEE80211_DEV(hw, &func->dev);
 	sdio_set_drvdata(func, d);
 
-	/*
-	 * The bus runs at 25 MHz while the firmware is downloaded, and is
-	 * raised to 50 MHz right after a successful self-check.
-	 */
-	saved_clock = func->card->host->ios.clock;
-	ssv6xxx_ng_clock_set(d, SSV6XXX_NG_CLOCK_LOW);
-
 	func->card->quirks |= MMC_QUIRK_LENIENT_FN0;
 	func->card->quirks |= MMC_QUIRK_BLKSZ_FOR_BYTE_MODE;
 
@@ -951,7 +879,7 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 	if (ret) {
 		dev_err(d->dev, "ssv6xxx_ng: probe: sdio_enable_func "
 			"failed %d\n", ret);
-		goto err_clock;
+		goto err_free_hw;
 	}
 
 	sdio_claim_host(func);
@@ -1019,6 +947,27 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 	dev_dbg(d->dev, "ssv6xxx_ng: probe: %s (identity 0x%08x)\n",
 		d->ops->name, d->sh.cfg.chip_identity);
 
+	/*
+	 * Identity summary, at info level: chip, factory tag, revision and what
+	 * the efuse was programmed with. It is the only place these reach
+	 * dmesg without dynamic debug, so a support report identifies the part
+	 * from the log alone (spec.md §8).
+	 *
+	 * The efuse line reads cfg.maddr[0] before select_mac(): at this point
+	 * that is still exactly what the efuse holds, and the line after it
+	 * names the address the interface will actually use and its source.
+	 */
+	dev_info(d->dev, "ssv6xxx_ng: chip: %s (identity 0x%08x), id '%s', "
+		 "tag 0x%016llx\n", d->ops->name, d->sh.cfg.chip_identity,
+		 d->sh.chip_id, (unsigned long long)d->sh.chip_tag);
+	dev_info(d->dev, "ssv6xxx_ng: efuse: mac %pM, r_cal 0x%02x sar 0x%02x "
+		 "xtal_off 0x%02x txp1 0x%02x txp2 0x%02x\n",
+		 d->sh.cfg.maddr[0], (u8)d->sh.cfg.r_calbration_result,
+		 (u8)d->sh.cfg.sar_result,
+		 (u8)d->sh.cfg.crystal_frequency_offset,
+		 (u8)d->sh.cfg.tx_power_index_1,
+		 (u8)d->sh.cfg.tx_power_index_2);
+
 	ret = ssv6xxx_ng_efuse_select_mac(d);
 	if (ret)
 		goto err_buffers;
@@ -1036,6 +985,41 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 		dev_err(d->dev, "ssv6xxx_ng: probe: PHY init failed %d\n", ret);
 		goto err_buffers;
 	}
+
+	/*
+	 * PHY summary at info level, from what init_hw() actually programmed:
+	 * crystal and regulator are the config the tables were patched with,
+	 * TX gain is the ADR_TX_GAIN_FACTOR value that ended up in the image
+	 * (revision default plus the module parameters), split into the four
+	 * TX_SCALE fields the RF block reads. The per-band offset the efuse
+	 * adds on top of this is applied per channel, in set_channel().
+	 */
+	switch (d->sh.cfg.crystal_type) {
+	case SSV6XXX_IQK_CFG_XTAL_26M:
+		crystal = 26;
+		break;
+	case SSV6XXX_IQK_CFG_XTAL_40M:
+		crystal = 40;
+		break;
+	default:
+		crystal = 24;
+		break;
+	}
+
+	tx_power = d->sh.tx_power_setting;
+	dev_info(d->dev, "ssv6xxx_ng: phy: crystal %u MHz, %s regulator, "
+		 "TX gain gn/b %u/%u%s, TX_SCALE 11b 0x%02x 11b_0d5 0x%02x "
+		 "11g 0x%02x 11g_0d5 0x%02x, default channel %u\n",
+		 crystal,
+		 d->sh.cfg.volt_regulator == SSV6XXX_VOLT_DCDC_CONVERT ?
+		 "DCDC" : "LDO",
+		 d->sh.cfg.wifi_tx_gain_level_gn,
+		 d->sh.cfg.wifi_tx_gain_level_b,
+		 (d->sh.cfg.wifi_tx_gain_level_gn ||
+		  d->sh.cfg.wifi_tx_gain_level_b) ? "" : " (chip default)",
+		 tx_power & 0xff, (tx_power >> 8) & 0xff,
+		 (tx_power >> 16) & 0xff, (tx_power >> 24) & 0xff,
+		 d->sh.cfg.def_chan);
 
 	/*
 	 * init_mac() also runs here, so the MAC soft reset, the WSID packet
@@ -1112,7 +1096,6 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 	 * The radio, the MAC and mac80211 are up; only the firmware download is
 	 * left, and that waits for ->start.
 	 */
-	d->saved_clock = saved_clock;
 	dev_dbg(d->dev, "ssv6xxx_ng: probe: ready, MAC %pM\n", d->mac);
 
 	return 0;
@@ -1151,7 +1134,6 @@ err_buffers:
 	if (d)
 		ssv6xxx_ng_free_buffers(d);
 err_disable:
-	ssv6xxx_ng_clock_set_detached(func, saved_clock);
 	sdio_claim_host(func);
 	sdio_disable_func(func);
 	sdio_release_host(func);
@@ -1160,8 +1142,7 @@ err_disable:
 		ieee80211_free_hw(hw);
 	return ret;
 
-err_clock:
-	ssv6xxx_ng_clock_set_detached(func, saved_clock);
+err_free_hw:
 	ieee80211_free_hw(hw);
 	return ret;
 }
@@ -1169,7 +1150,6 @@ err_clock:
 static void ssv6xxx_ng_remove(struct sdio_func *func)
 {
 	struct ssv6xxx_ng_dev *d = sdio_get_drvdata(func);
-	unsigned int saved_clock;
 
 	if (!d)
 		return;
@@ -1177,7 +1157,6 @@ static void ssv6xxx_ng_remove(struct sdio_func *func)
 	dev_dbg(&func->dev, "ssv6xxx_ng: remove: start\n");
 
 	d->started = false;
-	saved_clock = d->saved_clock;
 
 	/*
 	 * Order matters: unregistering mac80211 calls ->stop(), which uses the
@@ -1219,8 +1198,6 @@ static void ssv6xxx_ng_remove(struct sdio_func *func)
 	sdio_claim_host(func);
 	sdio_disable_func(func);
 	sdio_release_host(func);
-
-	ssv6xxx_ng_clock_set_detached(func, saved_clock);
 
 	sdio_set_drvdata(func, NULL);
 

@@ -64,8 +64,6 @@
 
 #define SSV6XXX_NG_DEF_BLOCK_SIZE	0x80
 #define SSV6XXX_NG_DEF_OUTPUT_TIMING	3
-#define SSV6XXX_NG_CLOCK_LOW		25000000
-#define SSV6XXX_NG_CLOCK_HIGH		50000000
 #define SSV6XXX_NG_SRAM_WRITE_ADDR	0xc0000860
 
 /* ------------------------------------------------------------------------ */
@@ -314,6 +312,14 @@ struct ssv6xxx_ng_cfg {
 	u32 def_chan;
 	u32 crystal_type;
 	u32 volt_regulator;
+	/*
+	 * Efuse calibration results, logged at info level by probe. Kept with
+	 * the vendor's spelling (ssv_cfg.h:37-38) even though nothing programs
+	 * them: they are the only way to tell a factory-calibrated part from a
+	 * blank efuse without reading the map again.
+	 */
+	u32 r_calbration_result;
+	u32 sar_result;
 	u32 crystal_frequency_offset;
 	u32 tx_power_index_1;
 	u32 tx_power_index_2;
@@ -378,6 +384,13 @@ struct ssv6xxx_ng_hw {
 	struct ssv6xxx_ng_dev *dev;
 	char chip_id[24];
 	u64 chip_tag;
+	/*
+	 * TX gain actually programmed into ADR_TX_GAIN_FACTOR by init_hw(): the
+	 * revision default (ops->def_tx_gain) with the tx_gain_gn/tx_gain_b
+	 * table rows applied. Stored so probe can log it without scanning the
+	 * patched PHY table again.
+	 */
+	u32 tx_power_setting;
 	u32 tx_desc_len;
 	u32 rx_desc_len;
 	u32 rx_pinfo_pad;
@@ -528,11 +541,6 @@ struct ssv6xxx_ng_stats {
 	atomic64_t ba_acked;
 	atomic64_t ba_retry;		/* MPDUs marked RETRY by a BA walk */
 	atomic64_t ba_beyond;		/* ... of which past the BA bitmap horizon */
-	atomic64_t rx_poll_staged;	/* supervision found a frame staged */
-	atomic64_t rx_gap_fast;		/* gap resolved by a self-assert <2 ms */
-	atomic64_t rx_gap_slow;		/* ... 2-10 ms */
-	atomic64_t rx_gap_doze;		/* ... >10 ms: only the doorbell resolved it */
-	atomic64_t rx_poll_kicked;	/* doorbells rung by the supervision */
 	atomic64_t rx_wq_lat_n;		/* rx_work runs */
 	atomic64_t rx_wq_lat_ns;	/* summed queue->start latency of rx_work */
 	atomic64_t rx_wq_lat_gt5ms;	/* ... runs that waited more than 5 ms */
@@ -543,7 +551,6 @@ struct ssv6xxx_ng_stats {
 	atomic64_t fc_stopped_ns;	/* time with at least one AC stopped */
 	atomic64_t txq_full_stops;	/* tx_pending hit MAX_TX_Q_LEN */
 	atomic64_t tx_stalls;		/* TX stall reports (queue busy, 0 sent) */
-	atomic64_t mask_lost;		/* INT_MASK found reprogrammed (RX gap check) */
 	atomic64_t rx_work_ns;		/* busy time per work item */
 	atomic64_t rx_deliver_ns;
 	atomic64_t tx_work_ns;
@@ -673,16 +680,6 @@ struct ssv6xxx_ng_dev {
 	struct work_struct rx_work;		/* stage 1: SDIO read into rx_pending */
 	struct work_struct rx_deliver_work;	/* stage 2: parse + mac80211 */
 	struct sk_buff_head rx_pending;
-	/* RX assert supervision: the firmware dozes and stops asserting DAT1
-	 * for staged completion events (seen with a correct mask, status 0x82
-	 * latched); this work doorbells REG_INT_TRIGGER when a frame sits
-	 * staged without INT_RX. RX-only: it never touches the TX path. */
-	struct delayed_work rx_poll;
-	unsigned long rx_kick_jiffies;	/* last RX doorbell ring time */
-	/* Consecutive supervision rounds with nothing staged (idle backoff). */
-	u8 rx_poll_idle_rounds;
-	/* Diagnostic: timestamp of a staged-but-unasserted gap (0 = none). */
-	atomic64_t rx_gap_start_ns;
 	struct mutex rx_mutex;
 	u8 *rx_buf;
 
@@ -719,7 +716,13 @@ struct ssv6xxx_ng_dev {
 	 */
 	struct dentry *stats_dentry;
 #endif
-	unsigned int saved_clock;
+	/*
+	 * Version the firmware published in ADR_TX_SEG, i.e. what actually
+	 * booted, kept for the info-level ->start summary. fw_check_version()
+	 * fails ->start on a mismatch, so a live interface means this is
+	 * SSV6XXX_NG_FW_VERSION.
+	 */
+	u32 fw_version;
 
 	/* Saved 11b CCA registers for the scan window. */
 	u32 scan_cca;
@@ -772,14 +775,11 @@ int ssv6xxx_ng_bus_read_discard(struct ssv6xxx_ng_dev *d, unsigned int readsize)
 int ssv6xxx_ng_irq_setmask_nolock(struct ssv6xxx_ng_dev *d, u8 mask);
 int ssv6xxx_ng_irq_trigger(struct ssv6xxx_ng_dev *d);
 int ssv6xxx_ng_irq_getstatus(struct ssv6xxx_ng_dev *d, u8 *status);
-int ssv6xxx_ng_irq_getmask(struct ssv6xxx_ng_dev *d, u8 *mask);
-int ssv6xxx_ng_card_pkt_len(struct ssv6xxx_ng_dev *d, u16 *len);
 int ssv6xxx_ng_irq_claim(struct ssv6xxx_ng_dev *d);
 void ssv6xxx_ng_irq_release(struct ssv6xxx_ng_dev *d);
 void ssv6xxx_ng_interface_reset(struct ssv6xxx_ng_dev *d);
-void ssv6xxx_ng_clock_set(struct ssv6xxx_ng_dev *d, u32 hz);
-void ssv6xxx_ng_clock_set_detached(struct sdio_func *func, u32 hz);
-void ssv6xxx_ng_clock_up(struct ssv6xxx_ng_dev *d);
+/* Bus clock the SDIO stack runs the card at (read-only, for the log). */
+u32 ssv6xxx_ng_bus_clock(struct ssv6xxx_ng_dev *d);
 int ssv6xxx_ng_sdio_register(void);
 void ssv6xxx_ng_sdio_unregister(void);
 
@@ -808,7 +808,6 @@ void ssv6xxx_ng_deinit_mac(struct ssv6xxx_ng_dev *d);
 /* hci.c */
 int ssv6xxx_ng_hci_start(struct ssv6xxx_ng_dev *d);
 void ssv6xxx_ng_hci_stop(struct ssv6xxx_ng_dev *d);
-void ssv6xxx_ng_hci_irq_resync(struct ssv6xxx_ng_dev *d);
 int ssv6xxx_ng_hci_enqueue(struct ssv6xxx_ng_dev *d, struct sk_buff *skb,
 			   int txqid, u32 flags);
 void ssv6xxx_ng_hci_txq_flush(struct ssv6xxx_ng_dev *d);
@@ -899,8 +898,6 @@ unsigned int ssv6xxx_ng_tx_id_threshold(void);
 unsigned int ssv6xxx_ng_max_aggr_num(void);
 unsigned int ssv6xxx_ng_tx_burst_pages(void);
 void ssv6xxx_ng_rx_queue(struct ssv6xxx_ng_dev *d);
-void ssv6xxx_ng_rx_poll_start(struct ssv6xxx_ng_dev *d);
-void ssv6xxx_ng_rx_poll_stop(struct ssv6xxx_ng_dev *d);
 unsigned int ssv6xxx_ng_volt_regulator(void);
 unsigned int ssv6xxx_ng_def_chan(unsigned int def);
 unsigned int ssv6xxx_ng_tx_gain_gn(void);

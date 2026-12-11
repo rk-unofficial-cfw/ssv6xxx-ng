@@ -37,27 +37,35 @@ Every step names the function and file that implements it.
 | # | Step | Function |
 |---|---|---|
 | 1 | `ieee80211_alloc_hw()` with `sizeof(struct ssv6xxx_ng_dev)`; init mutexes/locks/queues; `sdio_set_drvdata()` | `ssv6xxx_ng_probe()` |
-| 2 | Drop the SDIO clock to 25 MHz (vendor `ssv6xxx_low_sdio_clk`) | `ssv6xxx_ng_clock_set()` |
-| 3 | Card quirks `MMC_QUIRK_LENIENT_FN0 \| MMC_QUIRK_BLKSZ_FOR_BYTE_MODE`; then, **only with `CONFIG_PM`** (as the vendor probe, `hwif/sdio/sdio.c:1312`), one PMU wakeup pulse on `REG_PMU_WAKEUP` (0x01, 10 ms, 0x00) before the function is enabled. A failure is only a warning | `ssv6xxx_ng_probe()`, `ssv6xxx_ng_sdio_pmu_wakeup()` |
-| 4 | `sdio_enable_func()`, `sdio_set_block_size(128)` | `ssv6xxx_ng_probe()` |
-| 5 | Read the data/register I/O windows from FBR 0x00–0x02 / 0x70–0x72 | `ssv6xxx_ng_read_ports()` |
-| 6 | Output timing = 3, Fn1 status cleared. No `REG_INT_MASK` write: the vendor writes raw 0xff (all sources masked) at this point, but nothing can assert before ->start (chip in reset during the download, `sdio_claim_irq()` only in `hci_start()`, which programs the real mask right after the claim); writing the enabled mask 0xff through the ng wrapper would instead clear the register (1 = masked) and enable every source — the opposite of the vendor's intent | `ssv6xxx_ng_probe()` → `ssv6xxx_ng_sdio_writeb()` |
-| 7 | Allocate the three physically contiguous buffers (SDIO DMA 2 KiB, firmware bounce 32 KiB, RX frame 8 KiB) and the per-device copies of the four patched PHY/RF tables (§7.20) | `ssv6xxx_ng_alloc_buffers()`, `ssv6xxx_ng_tables_alloc()` |
-| 8 | Chip identity: `ADR_CHIP_ID_3..0` (`LONGSWAP` per word) → 16-char tag; `ADR_IC_TIME_TAG_0/1` → 64-bit tag | `ssv6xxx_ng_read_chip_info()` (in `efuse.c`) |
-| 9 | Efuse map: access enable `0xC0000328=0x11`, ID read `0xC2000128`, raw map walk `0xC200012C`/`0xC2000150`, restore `0x1800000a`; decode (every map read is bounds-checked against the length the card returned, `rd16(p, avail)`, so a short map cannot be read past the RX buffer) → chip identity, MAC, r-cal, SAR, crystal offset, TX power 1/2; `print_hex_dump` of the map and the parsed fields | `ssv6xxx_ng_efuse_read()` |
-| 10 | Revision ops lookup from the efuse chip identity; unknown → `dev_err` + `-ENODEV` | `ssv6xxx_ng_ops_by_identity()` (in `main.c`) |
-| 11 | MAC policy, then derive the secondary address | `ssv6xxx_ng_efuse_select_mac()` |
-| 12 | Static config from the module parameters (`hw_caps`, `def_chan`, `crystal_type`, `volt_regulator`, TX gain levels) | `ssv6xxx_ng_config_init()` (in `main.c`) |
-| 13 | `init_hw`: descriptor lengths, `rx_pinfo_pad=4`, `tx_page_available=126`, `tx_page_free=126`, `ampdu_divider=2`; install the revision's `ch_cfg` rows; copy Z's PHY info head; apply the revision RF patch; crystal type, crystal offset, TX gain, regulator patches (all on the device's own copy of the tables, §7.20); write the RF table; `ADR_PHY_EN_1=0`; PLL reset; write the PHY table; bus sanity write/read `0xEAAAAAAA`; GPIO/pin/clock registers; tune `def_chan`; enable the PHY engines | `ssv6xxx_ng_init_hw()` (in `init.c`) |
-| 14 | `init_mac`: A-MPDU delimiter CRC auto-check (`ADR_MTX_MISC_EN` bit 5, read back, only with `SSV6200_HW_CAP_AMPDU_TX`), MAC soft reset (bounded 10 000 reads), AIFSN, `ADR_HCI_TX_RX_INFO_SIZE`, MMU/MRX watchdog/ID thresholds, TSF enable, packet buffers for `SSV_RC_MAX_STA` WSIDs (+ the 8×256-byte allocator probe), zero the per-WSID security blocks, `ADR_SCRT_SET` PN ID, PHY info tables 39/39/8 with read-back confirmation, `ADR_INFO_*`, `ADR_GLBLE_SET`, STA MAC/BSSID, trap reasons, WSID0/1, RX flow routes, replay-ignore, decision table (16+9 entries, confirmed), `OP_MODE_STA`, `ADR_SDIO_MASK=0xfffe1fff`, TX low-threshold trigger | `ssv6xxx_ng_init_mac()` (in `init.c`) |
-| 15 | Three workqueues: the ordered `d->wq` (`alloc_ordered_workqueue` — every mac80211 delivery runs here one item at a time), the RX read `d->rx_wq` and the TX drain `d->tx_wq` (each `alloc_workqueue(WQ_UNBOUND, max_active 1)` — the SDIO-side stages, which overlap the delivery and each other instead of queuing behind either); HCI queues, TX queues, RX stages, A-MPDU state (`ampdu_mutex`, `ampdu_work` unarmed) | `ssv6xxx_ng_hci_alloc()`, `ssv6xxx_ng_tx_alloc()`, `ssv6xxx_ng_rx_alloc()`, `ssv6xxx_ng_ampdu_init()` |
-| 16 | Band/rate/HT tables and `ieee80211_register_hw()`, **last**: nothing in userspace can raise the interface before this returns | `ssv6xxx_ng_mac80211_alloc()` (in `main.c`) |
+| 2 | Card quirks `MMC_QUIRK_LENIENT_FN0 \| MMC_QUIRK_BLKSZ_FOR_BYTE_MODE`; then, **only with `CONFIG_PM`** (as the vendor probe, `hwif/sdio/sdio.c:1312`), one PMU wakeup pulse on `REG_PMU_WAKEUP` (0x01, 10 ms, 0x00) before the function is enabled. A failure is only a warning | `ssv6xxx_ng_probe()`, `ssv6xxx_ng_sdio_pmu_wakeup()` |
+| 3 | `sdio_enable_func()`, `sdio_set_block_size(128)` | `ssv6xxx_ng_probe()` |
+| 4 | Read the data/register I/O windows from FBR 0x00–0x02 / 0x70–0x72 | `ssv6xxx_ng_read_ports()` |
+| 5 | Output timing = 3, Fn1 status cleared. No `REG_INT_MASK` write: the vendor writes raw 0xff (all sources masked) at this point, but nothing can assert before ->start (chip in reset during the download, `sdio_claim_irq()` only in `hci_start()`, which programs the real mask right after the claim); writing the enabled mask 0xff through the ng wrapper would instead clear the register (1 = masked) and enable every source — the opposite of the vendor's intent | `ssv6xxx_ng_probe()` → `ssv6xxx_ng_sdio_writeb()` |
+| 6 | Allocate the three physically contiguous buffers (SDIO DMA 2 KiB, firmware bounce 32 KiB, RX frame 8 KiB) and the per-device copies of the four patched PHY/RF tables (§7.20) | `ssv6xxx_ng_alloc_buffers()`, `ssv6xxx_ng_tables_alloc()` |
+| 7 | Chip identity: `ADR_CHIP_ID_3..0` (`LONGSWAP` per word) → 16-char tag; `ADR_IC_TIME_TAG_0/1` → 64-bit tag | `ssv6xxx_ng_read_chip_info()` (in `efuse.c`) |
+| 8 | Efuse map: access enable `0xC0000328=0x11`, ID read `0xC2000128`, raw map walk `0xC200012C`/`0xC2000150`, restore `0x1800000a`; decode (every map read is bounds-checked against the length the card returned, `rd16(p, avail)`, so a short map cannot be read past the RX buffer) → chip identity, MAC, r-cal, SAR, crystal offset, TX power 1/2 (kept in `cfg.r_calbration_result`/`sar_result`, the vendor's `ssv_cfg.h` fields); the raw map is `print_hex_dump_debug()`d, i.e. only with dynamic debug on. A blank map is logged at info level | `ssv6xxx_ng_efuse_read()` |
+| 9 | Revision ops lookup from the efuse chip identity; unknown → `dev_err` + `-ENODEV`. On success, the two info-level identity lines (`chip:` with the revision, 16-char id and IC tag, then `efuse:` with the decoded fields), §8 | `ssv6xxx_ng_ops_by_identity()` (in `main.c`) |
+| 10 | MAC policy, then derive the secondary address; logs the address in use and where it came from at info level | `ssv6xxx_ng_efuse_select_mac()` |
+| 11 | Static config from the module parameters (`hw_caps`, `def_chan`, `crystal_type`, `volt_regulator`, TX gain levels) | `ssv6xxx_ng_config_init()` (in `main.c`) |
+| 12 | `init_hw` (ends with the info-level `phy:` summary: crystal, regulator, TX gain level and the four `TX_SCALE` bytes of `ADR_TX_GAIN_FACTOR`, `def_chan`): descriptor lengths, `rx_pinfo_pad=4`, `tx_page_available=126`, `tx_page_free=126`, `ampdu_divider=2`; install the revision's `ch_cfg` rows; copy Z's PHY info head; apply the revision RF patch; crystal type, crystal offset, TX gain, regulator patches (all on the device's own copy of the tables, §7.20); write the RF table; `ADR_PHY_EN_1=0`; PLL reset; write the PHY table; bus sanity write/read `0xEAAAAAAA`; GPIO/pin/clock registers; tune `def_chan`; enable the PHY engines | `ssv6xxx_ng_init_hw()` (in `init.c`) |
+| 13 | `init_mac`: A-MPDU delimiter CRC auto-check (`ADR_MTX_MISC_EN` bit 5, read back, only with `SSV6200_HW_CAP_AMPDU_TX`), MAC soft reset (bounded 10 000 reads), AIFSN, `ADR_HCI_TX_RX_INFO_SIZE`, MMU/MRX watchdog/ID thresholds, TSF enable, packet buffers for `SSV_RC_MAX_STA` WSIDs (+ the 8×256-byte allocator probe), zero the per-WSID security blocks, `ADR_SCRT_SET` PN ID, PHY info tables 39/39/8 with read-back confirmation, `ADR_INFO_*`, `ADR_GLBLE_SET`, STA MAC/BSSID, trap reasons, WSID0/1, RX flow routes, replay-ignore, decision table (16+9 entries, confirmed), `OP_MODE_STA`, `ADR_SDIO_MASK=0xfffe1fff`, TX low-threshold trigger | `ssv6xxx_ng_init_mac()` (in `init.c`) |
+| 14 | Three workqueues: the ordered `d->wq` (`alloc_ordered_workqueue` — every mac80211 delivery runs here one item at a time), the RX read `d->rx_wq` and the TX drain `d->tx_wq` (each `alloc_workqueue(WQ_UNBOUND, max_active 1)` — the SDIO-side stages, which overlap the delivery and each other instead of queuing behind either); HCI queues, TX queues, RX stages, A-MPDU state (`ampdu_mutex`, `ampdu_work` unarmed) | `ssv6xxx_ng_hci_alloc()`, `ssv6xxx_ng_tx_alloc()`, `ssv6xxx_ng_rx_alloc()`, `ssv6xxx_ng_ampdu_init()` |
+| 15 | Band/rate/HT tables and `ieee80211_register_hw()`, **last**: nothing in userspace can raise the interface before this returns | `ssv6xxx_ng_mac80211_alloc()` (in `main.c`) |
 
 As in the vendor (`ssv6xxx_init_device()`: `ssv6xxx_init_hw()` then
 `ssv6xxx_init_mac()`), the radio and the MAC are brought up in probe: the RF and
 PHY tables are written, `def_chan` is tuned and the MAC soft reset plus the whole
 MAC register state are programmed while the interface does not exist yet. Only
 the firmware download waits for `->start`.
+
+Probe is where the part identifies itself, so it emits exactly four info-level
+lines and nothing else at that level: `chip:` (revision, 16-char factory id, IC
+tag), `efuse:` (MAC and calibration fields as programmed), `mac:` (the address
+the interface uses and whether it came from the efuse, the `mac` parameter or the
+vendor default) and `phy:` (crystal, regulator, TX gain, `def_chan`). The efuse
+line reads `cfg.maddr[0]` after the decode and before `select_mac()`, which is
+why it shows the factory address even when a module parameter overrides it. §8
+lists the whole set and why it is an exception to the dynamic-debug-only rule.
 
 **`ieee80211_register_hw()` is the last probe step, unlike in the vendor.** It is
 what publishes the netdev, so everything that `->start`/`->tx` touch — the three
@@ -81,14 +89,13 @@ right after it.
 | # | Step | Function |
 |---|---|---|
 | 1 | `deinit_mac()` (release the previous instance's WSID packet buffers and any partial set) then `init_mac()` **on every start**, as `ssv6200_start()` does: MAC soft reset + full MAC re-programming + fresh WSID packet buffers; the stations that survived a restart get their hardware WSID re-programmed | `ssv6xxx_ng_deinit_mac()`, `ssv6xxx_ng_init_mac()`, `ssv6xxx_ng_sta_wsid_program()` |
-| 2 | Firmware download + self-check (3 attempts) | `ssv6xxx_ng_fw_download()` (`firmware.c`) |
-| 3 | Raise the SDIO clock to 50 MHz (clamped to host `f_min`/`f_max`) | `ssv6xxx_ng_clock_up()` |
-| 4 | `ADR_TX_SEG == SSV6XXX_NG_FW_VERSION` (16380) version gate; mismatch is fatal | `ssv6xxx_ng_fw_check_version()` |
-| 5 | `INIT_CALI` host command: `init_iqk_cfg` + PHY/RF tables, then `mdelay(50)` | `ssv6xxx_ng_do_iq_calib()` |
-| 6 | Z/P only: latch `ch_cfg[].ch1_12_value` from the calibrated registers | `ssv6xxx_ng_start()` |
-| 7 | Tune the current channel (or `def_chan`) | `ssv6xxx_ng_set_channel()` |
-| 8 | `ADR_PHY_EN_1` macro-engine bit (the vendor's "firmware version OK" step) | `ssv6xxx_ng_reg_set_bits()` |
-| 9 | HCI start (claim the IRQ, RX + resource-low mask, IRQ trigger), `rf_enable()`, `ieee80211_wake_queues()`, one `schedule_work(rx_work)` to drain the frames queued during `->start`, arm the RX supervision | `ssv6xxx_ng_hci_start()`, `ssv6xxx_ng_rf_enable()`, `ssv6xxx_ng_rx_poll_start()` |
+| 2 | Firmware download + self-check (3 attempts); on success one info-level line with the image name, the identification it carries (`V7.6.0`, build date/time) and the checksum | `ssv6xxx_ng_fw_download()` (`firmware.c`) |
+| 3 | `ADR_TX_SEG == SSV6XXX_NG_FW_VERSION` (16380) version gate; mismatch is fatal | `ssv6xxx_ng_fw_check_version()` |
+| 4 | `INIT_CALI` host command: `init_iqk_cfg` + PHY/RF tables, then `mdelay(50)` | `ssv6xxx_ng_do_iq_calib()` |
+| 5 | Z/P only: latch `ch_cfg[].ch1_12_value` from the calibrated registers | `ssv6xxx_ng_start()` |
+| 6 | Tune the current channel (or `def_chan`) | `ssv6xxx_ng_set_channel()` |
+| 7 | `ADR_PHY_EN_1` macro-engine bit (the vendor's "firmware version OK" step) | `ssv6xxx_ng_reg_set_bits()` |
+| 8 | HCI start (claim the IRQ, RX + resource-low mask, IRQ trigger), `rf_enable()`, `ieee80211_wake_queues()`, one `schedule_work(rx_work)` to drain the frames queued during `->start`; then the single info-level `ifup: done` line (firmware version, channel, bus clock) | `ssv6xxx_ng_hci_start()`, `ssv6xxx_ng_rf_enable()`, `ssv6xxx_ng_rx_queue()` |
 
 A plain `ifdown`/`ifup` therefore re-runs the whole MAC bring-up: `init_mac()`
 resets the MAC, zeroes every WSID key block and allocates a fresh set of packet
@@ -110,16 +117,12 @@ aggregate) → disable the hardware BA block
 (`ADR_BA_CTRL = 0`) → `rf_disable` → HCI stop (mask all interrupts — the
 register takes the complement, so `hci_stop()` passes 0 and writes 0xff —
 release the SDIO IRQ) → `cancel_work_sync(tx_work, rx_work,
-rx_deliver_work)` + `cancel_delayed_work_sync(rx_poll)` + drain `rx_pending` →
+rx_deliver_work)` + drain `rx_pending` →
 flush the
 software and hardware TX queues → clear `vif`, `bssid`, `assoc`, `aid`. This is
 `ssv6xxx_ng_mac_teardown()`, also called from `->start` when
 `ieee80211_reconfig()` restarts the device without an intervening `->stop`, so
-the HCI is never left armed. It stops the RX supervision **first**
-(`ssv6xxx_ng_rx_poll_stop()` at the top of `mac_teardown()`), not only in
-`->stop`: the restart path never runs `->stop`, and the 25 ms supervision work
-re-arms itself, so it would come back and read the card while `init_mac()`
-reprograms it. It does **not** free the WSID packet buffers (the
+the HCI is never left armed. It does **not** free the WSID packet buffers (the
 next `->start` releases and re-allocates them, see §2.1) and it leaves the PHY/RF
 state written by `init_hw()` alone: a start/stop cycle re-runs the whole MAC init
 but not the RF table. The two callers differ in what happens to the station
@@ -138,6 +141,11 @@ while `d->vif` is set (`main.c`). Keeping it would trip
 `WARN_ON(res)` in `net/mac80211/util.c:2012` and take the interface down on
 every `ieee80211_reconfig()`.
 
+`->stop` closes the info-level pair: `ssv6xxx_ng: ifdown: done, channel N`, where
+`N` is read from `d->hw_chan` before the teardown (the teardown leaves the radio
+where it was and does not report it back). `->remove` and every other teardown
+step stay at debug level.
+
 ### 2.4 Remove (`sdio.c: ssv6xxx_ng_remove()`)
 
 the debugfs entry (`ssv6xxx_ng_debugfs_exit()`, before the wiphy goes: §7.22) →
@@ -145,7 +153,7 @@ the debugfs entry (`ssv6xxx_ng_debugfs_exit()`, before the wiphy goes: §7.22) �
 masks every source with a final 0xff register write) → release the
 SDIO IRQ → free RX/TX/HCI state → release the WSID packet buffers from
 `init_mac()` → free the buffers and the per-device table copies →
-`sdio_disable_func()` → restore the original SDIO clock → `ieee80211_free_hw()`
+`sdio_disable_func()` → `ieee80211_free_hw()`
 (the device struct lives inside the hw private area, so it is the last thing
 freed). No further `REG_INT_MASK` write: the vendor's raw 0xff at this point
 is the state `hci_stop()` has already left behind, and writing the enabled
@@ -165,12 +173,11 @@ mask 0xff through the ng wrapper would clear the register instead (1 = masked).
 | `tx_id_threshold` | uint | 63 | max TX IDs in flight (`ADR_TRX_ID_THRESHOLD`, 8-bit field, clamped 1-127; vendor 63). 19 stalls TCP under loss at MCS 7 where 63/64 sustain 18.1 Mbit/s uplink |
 | `max_aggr_num` | uint | 24 | max MPDUs per TX A-MPDU (clamped 1-24; vendor `volatile int max_aggr_num`, a runtime knob there too). Sets the per-TID `agg_num_max` and the aggregation fill limit. With the 64-slot BA window only 64/24 ≈ 2.67 aggregates fit in flight: a third parked aggregate waits for BA completions and increments `ba_win_full` (`flush_early()` refuses to send an aggregate that does not fit the window, vendor parity) — lowering it trades per-aggregate overhead for window room and faster ACK turnaround |
 | `tx_burst_pages` | uint | 64 | page budget of a single HCI drain round (0 = unlimited, vendor behaviour). The 2025-11 bidir wedge showed the firmware dying when the drain handed it 2-3 back-to-back ~16 KB aggregates (63 pages each on the 126-page pool). The default caps one round at one max-size aggregate; the remainder waits for the next RESOURCE_LOW/enqueue kick |
-| `rx_poll` supervision | — | — | fixed 25 ms period, doorbell rate-limited to 10 ms (`SSV6XXX_NG_RX_KICK_MS`, §5.5); not a module parameter |
 | `ampdu` | bool | **true** | A-MPDU TX aggregation and RX BA session; `0` gives no caps (`SSV6200_HW_CAP_AMPDU_TX` **and** `SSV6200_HW_CAP_AMPDU_RX`), no `AMPDU_AGGREGATION`, no sessions in either direction and no delayed work — the driver behaves exactly as before the A-MPDU port. Validated on hardware: aggregates on air, BlockAcks processed, window draining, DHCP completing. **With `0` an aggregating AP still aggregates**: the A-MPDU parameters are part of the association's HT capabilities and mac80211 sends them regardless of the flag, so the peer has no way to learn that this end has no BA agreement; it keeps sending A-MPDUs, the hardware ACKs only the first subframe and the rest is lost (measured 2026-12 on an RK322x: RX ≈1 Mbit/s in 128 KB bursts with whole seconds of no progress, against tens of Mbit/s with `ampdu=1`). The parameter is therefore a **TX-side** A/B knob; a real "no aggregation" receive mode would have to drop 11n from the association (todo.md) |
 | `hw_decrypt` | bool | **true** | Hardware decryption of received data frames (CCMP/TKIP, §5.8); `0` gives the pre-offload behaviour (mac80211 software crypto both ways): no `SSV6200_HW_CAP_SECURITY`, no `WSID_OP` host commands, `ADR_RX_FLOW_DATA` without the security engine |
 
 Fixed at the RK322x vendor values (not knobs): SDIO block size 128, output
-timing 3, clock 25 → 50 MHz, ID/page thresholds 63/63/126/126 (the
+timing 3, ID/page thresholds 63/63/126/126 (the
 non-`SSV6200_ECO` branch of `ssv6200.h`), TX low
 threshold `0x80000000 | 2<<16 | 63`, generic decision table, hw caps (HT, 2
 GHz, SGI20, A-MPDU RX).
@@ -228,7 +235,7 @@ MAC resolution order: `mac` parameter → efuse → vendor default
 | frame read | peek: `INT_STATUS` and the 2-byte length from `REG_CARD_PKT_LEN_0/1` (does not consume the staged frame), one logical snapshot (`ssv6xxx_ng_rx_peek_status()`), `sdio_align_size()`; then `ssv6xxx_ng_bus_read_frame()` CMD53s the aligned size **straight into the caller's buffer** — a freshly allocated skb for data frames, so the SDIO transfer is the only copy. All Fn1-register access is CMD52 only: the registers live in the CCCR/FBR region (0x00–0x1ff) where the SDIO spec allows no CMD53 — measured on hardware, a CMD53 there times out (−110, 2025) while the data/register windows at 0x10000/0x10020 accept it. Both length bytes are always read: a zero low byte is ambiguous (no staged frame, **or** a frame of exactly 256·k bytes — a conditional second read would stall the queue on those). Frames larger than the RX buffer are consumed into a scratch buffer and discarded (`ssv6xxx_ng_bus_read_discard()`) |
 | interrupt | `sdio_claim_irq(ssv6xxx_ng_sdio_isr)` in `hci_start()`, `sdio_release_irq()` in `hci_stop()`. The handler runs in the SDIO IRQ thread (host claimed, SDIO I/O may sleep, as the vendor ISR which drains both sources inline): it reads `REG_INT_STATUS` once and routes the enabled sources — `INT_RX` queues `rx_work`, `RESOURCE_LOW` queues `hci_kick_work` on `d->tx_wq` (the TX drain for resource-starved leftovers; the vendor runs `_do_tx()` inline in the ISR thread, the shipped build has no `ENABLE_WAKE_IO_ISR_WHEN_HCI_ENQUEUE` so there the firmware assert is the only TX kick, while here every `hci_enqueue()` kicks its own drain too). No mac80211 call and no SDIO write in IRQ context. Without the TX routing a latched `RESOURCE_LOW` keeps DAT1 asserted and the ISR re-fires (~30 ms cadence) doing nothing — seen on hardware, 2025. `REG_INT_MASK` writes are cached: an idempotent write (the register already holds the value) is skipped. The resource-low bit is now decided **once** per drain round, in `hci_do_tx()`'s tail: armed when the round leaves frames queued (the firmware then asserts as it frees pages) and masked off when the queues are empty. `hci_work()` no longer re-arms it before draining, which used to cost a second cached write plus a second `hci_mutex` acquisition per TX kick. Arming after the drain is not too late: the firmware's assert is latched in `REG_INT_STATUS` and lands as soon as the mask allows it. The cache is invalidated in `hci_start()` (after a firmware download the Fn1 registers may have been reset) and in `interface_reset()`, both under `hci_mutex` like every other accessor. Like the vendor, the HCI-level `int_mask` bookkeeping counts **enabled** bits; the complement (register bit 1 = masked) is applied exactly once, in `ssv6xxx_ng_irq_mask_to_reg()`, so HCI-level writers pass `d->int_mask`, not `~d->int_mask` as the vendor's `ssv_hci.c` does into its `irq_setmask` (a first fix removed a double complement that inverted the mask written at `hci_start()`: RX/RESOURCE_LOW ended up masked and everything else enabled) |
 | interface reset | vendor `interface_reset` (`ssv6xxx_sdio_reset()`, ported verbatim): the three RX flows to `M_ENG_MACRX\|(M_ENG_TRASH_CAN<<4)`, then `SSV6XXX_HOST_CMD_PS` (dummy 0), then the PMU wakeup (`REG_PMU_WAKEUP` 1, 10 ms, 0); used by probe (as the vendor does). The firmware-hung recovery that also called it was removed (todo.md) |
-| clock | `host->ios.clock` + `host->ops->set_ios()`, clamped to `f_min`/`f_max` |
+| bus clock | never set by the driver: the SDIO stack owns it (DT `max-frequency` / mmc host config, §7.25); `ssv6xxx_ng_bus_clock()` only reads `host->ios.clock` back for the `ifup: done` line |
 
 Every buffer handed to `sdio_memcpy_*io()` is `kmalloc()`'d (skb data or an
 explicit bounce buffer): `request_firmware()` returns a `vmalloc()` region,
@@ -277,14 +284,30 @@ per attempt (3):
 
 `util.c` (with the rate/timing arithmetic in `rate.c`) holds the pure
 arithmetic (`ssv6xxx_ng_fw_checksum()`,
-`ssv6xxx_ng_fw_block_count()`, `ssv6xxx_ng_fw_tail_len()`), unit tested
-against the real `firmware/ssv6051-sw.bin` (81176 bytes, 80 status blocks,
-16384-byte tail, checksum `0x0d0000`).
+`ssv6xxx_ng_fw_block_count()`, `ssv6xxx_ng_fw_tail_len()`,
+`ssv6xxx_ng_fw_ident()`), unit tested against the real
+`firmware/ssv6051-sw.bin` (81176 bytes, 80 status blocks, 16384-byte tail,
+checksum `0x0d0000`, identification `V7.6.0` / `Nov  6 2017` / `09:17:27`).
+
+**Identification the image carries.** `ssv6xxx_ng_fw_ident()` recovers the
+version and build stamp from the image itself: `"OS version: %s\n"` followed by
+`V7.6.0`, and `"%s FW built at %s %s\n"` followed by `SSV6200`, `Nov  6 2017`
+and `09:17:27` (blob offsets `0x11030`-`0x1106d`). They are the argument strings of two
+`soc_printf()` calls of the firmware, found by anchoring on the two literals
+and reading the next printable C-strings — never by fixed offset, so a new blob
+only changes what gets printed. It is best effort (a stripped image just logs
+the size and checksum), and it is **cosmetic**: the gate stays the numeric
+`ADR_TX_SEG` compare, exactly as in the vendor, which has no equivalent read at
+all. Nothing else exposes the strings: the firmware has no host command that
+returns them (`todo.md`) and its rodata cannot be read back out of SRAM (there
+is no SRAM read path in this driver or in the vendor's). The image dump is
+`print_hex_dump_debug()`, so it only appears with dynamic debug on.
 
 **Version gate.** After the self-check `ADR_TX_SEG` must read
 `SSV6XXX_NG_FW_VERSION` = **16380** (`0x3FFC`). That is the version the shipped
 image publishes: `firmware/ssv6051-sw.bin` is firmware V7.6.0, built
-2017-11-06, and its boot code stores that literal into `0xc0000a10` (blob
+2017-11-06 (see `ssv6xxx_ng_fw_ident()` above), and its boot code stores that
+literal into `0xc0000a10` (blob
 offset `0x1F40`, literal at `0x2050`). The vendor reference expects **12978**
 (`reference/ssv6xxx/include/ssv_firmware_version.h`, driver
 `include/ssv_version.h` = 13696, a different value: the driver's own build
@@ -590,68 +613,47 @@ wait behind every delivery.
   and signal: the mac80211 beacon monitor resets only on those, so the log
   distinguishes "frame never reached the driver" from "mac80211 dropped it".
 
-**RX supervision (`ssv6xxx_ng_rx_poll()` + `ssv6xxx_ng_rx_kick()`, RX-only).**
-The firmware dozes and stops asserting DAT1 for staged frames —
-TX-completion HOST_EVENTs included — *independently of the host mask*: with
-RX enabled and the mask verified correct, the status register was seen
-holding stale TX/RESOURCE_LOW bits (0x82) while a BA response sat staged and
-the A-MPDU BA timeout retired it 800 ms later, collapsing TCP. Measured over
-a session (2025): 1341 of 1807 staged checks found `INT_RX` clear — the doze
-is the normal state between completions, not a rare event. (The earlier
-belief that the non-assertion was caused by the RX interrupt being masked —
-the double complement in the HCI mask write, see the interrupt table — was
-wrong only in part: the mask bug did mask RX at the card, but the dozing
-persists with a correct mask too.) Recovery is the doorbell
-(`REG_INT_TRIGGER`, the same kick `hci_start()` uses); after the ring the
-firmware asserts DAT1 itself and keeps asserting. Measured on hardware with
-a gap-latency instrumentation (2025): of 35215 staged-but-unasserted gaps,
+**Firmware doze: no host-side supervision (removed 2026-12).** The firmware
+dozes: it stops asserting DAT1 for staged frames — TX-completion HOST_EVENTs
+included — *independently of the host mask*. Measured over a session (2025):
+1341 of 1807 staged checks found `INT_RX` clear, so the doze is the normal state
+between completions, not a rare event. (The earlier belief that the
+non-assertion was caused by the RX interrupt being masked — the double
+complement in the HCI mask write, see the interrupt table — was wrong: the
+mask bug did mask RX at the card, but the dozing persists with a correct mask
+too.) The driver used to answer with a 25 ms `rx_poll` delayed work that rang
+the doorbell (`REG_INT_TRIGGER`, the same kick `hci_start()` uses) whenever a
+frame sat staged without `INT_RX`; after the ring the firmware asserts DAT1
+itself and keeps asserting. Instrumented: of 35215 staged-but-unasserted gaps,
 83% resolved by the firmware's own assert within 10 ms (`rx_gap_fast` <2 ms,
-`rx_gap_slow` 2-10 ms) and only 2% were real dozes needing the doorbell
-(`rx_gap_doze`) — so `rx_work` records the gap timestamp but **never rings**;
-the only ringer is the 25 ms supervision work (`rx_poll_kicked` counts its
-doorbells, rate-limited to `SSV6XXX_NG_RX_KICK_MS` = 10 ms, a limit that
-must stay well below the 800 ms BA timeout: with 800 ms the completions
-expired in 804 ms timeout storms, with 100 ms the TX window still blocked
-2868 times). An earlier event-driven variant that rang the doorbell at the
-gap itself measured 4000 doorbells per session — almost all superfluous,
-the host racing the self-assert it was about to receive.
-`rx_work` still gates every read on `INT_RX` (a mid-staging read wedges the
-card; an experiment that dropped the gate was reverted, 2024). The
-supervision never touches the TX path — the TX drain is kicked by
-`hci_enqueue()` and by the ISR on a RESOURCE_LOW assert, so RX and TX remain
-fully decoupled.
+`rx_gap_slow` 2-10 ms) and 2% were real dozes needing the doorbell
+(`rx_gap_doze`); an earlier event-driven variant that rang at the gap itself
+measured 4000 almost-all-superfluous rings per session.
 
-**The gap path also verifies the mask (`mask_lost`).** Before ringing, the
-supervision reads `REG_INT_MASK` back and compares it with the byte the driver
-last wrote (`d->int_mask_written`, not `~d->int_mask`: the drain tail computes a
-new mask under `int_lock` and writes it after releasing it, so comparing against
-`int_mask` would report a false loss in that window). A mismatch increments
-`mask_lost`, logs both bytes (`dev_err_ratelimited`) and rewrites the register
-via `ssv6xxx_ng_hci_irq_resync()`, which clears the write cache first — the
-cached write would otherwise be skipped forever. Why it matters: nothing in this
-driver clears `INT_RX` after `hci_start()` (the drain's tail only flips
-`RESOURCE_LOW`/`TX`, `hci_stop()` is teardown, and `irq_mask_to_reg()` applies
-the 1-is-masked complement once), but the mask write is **cached** — an
-idempotent write is skipped (`sdio.c`) — and the register was never read back.
-The firmware is known to reset Fn1 registers behind the host, which is exactly
-why `hci_start()` and `interface_reset()` invalidate that cache after a firmware
-download and after a PMU pulse; if a doze did the same, the driver would never
-write again and `INT_RX` would not assert until a `RESOURCE_LOW` flip rewrote
-the register. The vendor is immune by construction (it writes `REG_INT_MASK`
-unconditionally on every event and ORs the pending status into its mask on every
-interrupt). Reading the register costs one CMD52 per supervision round (25-200
-ms), never per frame, and both outcomes are informative: `mask_lost > 0` means
-the cache hid a reset — and the rewrite repairs it on the spot; `mask_lost == 0`
-across a run means the register was right and the firmware really is not
-asserting, i.e. the doze the doorbell covers.
+That supervision has been **removed, together with its doorbell, the
+`rx_gap_fast/slow/doze` classification and the `REG_INT_MASK` read-back guard
+(`mask_lost`) that lived in it**: the vendor driver has no equivalent — it
+drains only inside its ISR, in a loop gated on `INT_RX` (`_do_rx()`,
+`hci/ssv_hci.c:424`) and rings `REG_INT_TRIGGER` exactly once, at HCI start
+(`hci/ssv_hci.c:78`) — and RX is ISR-driven here too: the SDIO ISR queues
+`rx_work` on an `INT_RX` assert, `rx_work` drains while the gate is set and
+stops when it clears (`rx_work` still gates every read on `INT_RX`: a
+mid-staging read wedges the card, an experiment that dropped the gate was
+reverted, 2024). A dozed frame therefore waits for the next assert the firmware
+makes by itself — the next frame it stages, the next completion — instead of
+for a 25 ms timer. The measured cost of that trade is the 2% of gaps above:
+extra latency on those frames, bounded by the firmware's next assert. If a run
+stalls with `rx_work` idle and `rx_wq_lat` flat, the firmware's doze is the
+first thing to look at, not the bus.
 
-*Measured (2026-12):* `mask_lost 0` with `rx_gap_doze 751`, `rx_poll_kicked
-2161` and `rx_gap_fast/slow` 3146/1251 over 56 251 frames. The register held
-exactly the byte the driver wrote, so the cached write hid nothing and the
-missing assert is the firmware's own doze. The check stays as a guard: it is
-one CMD52 per supervision round that finds a gap (never per frame) and it
-repairs the case it detects, which the cache would otherwise keep hidden for
-the lifetime of the interface.
+The mask-cache hazard the removed guard covered is unchanged and now
+undiagnosed: the mask write is cached (an idempotent write is skipped) and only
+`hci_start()`/`interface_reset()` invalidate that cache, so a firmware Fn1
+reset mid-run would leave `INT_RX` masked with no write left to reprogram it.
+Measured `mask_lost 0` across runs before the removal, i.e. never observed.
+Recorded here as a known risk (todo.md) rather than as a timer: the vendor is
+immune by construction (it writes `REG_INT_MASK` unconditionally on every event
+and ORs the pending status into its mask on every interrupt).
 
 **Firmware-hung recovery: removed (2025-06).** The doze has a fatal variant
 on paper: a staged frame that *no* doorbell ever revives (the 2025-11
@@ -668,8 +670,10 @@ doorbell, its `interface_reset()` was not vendor-parity, the post-restart
 now (`->start` runs `init_mac()` on every call and the restart keeps the slots,
 §2.2/§2.3) — a full reload every
 1-6 s, including during idle. With the recovery disabled
-(`rx_doze_strikes=0`) the card did not wedge at all: the doorbell
-supervision above keeps it alive, so the machinery was deleted outright.
+(`rx_doze_strikes=0`) the card did not wedge at all: the doorbell supervision
+then in the tree kept it alive, so the machinery was deleted outright. That
+supervision has since been removed as well (§5.5): RX is ISR-driven again
+and nothing on the host side wakes a dozing firmware.
 The pieces worth keeping from that experiment are in the tree: the
 vendor-parity `interface_reset()` (used by probe), the station-slot release
 in `mac_teardown()` (correct for any `ieee80211_restart_hw()`, and the
@@ -1203,9 +1207,18 @@ The pieces (vendor source named per item):
   reverses it (types → `ME_NONE`, WSID bookkeeping cleared); mac80211 always
   disables keys before removing the station, so a disconnect leaves the engine
   passing frames through.
-* **RX marking.** §5.5. TKIP parity note: the engine strips the MIC and nobody
-  verifies it (no `RX_FLAG_MIC_STRIPPED`, no software replay) — vendor parity,
-  and TKIP is deprecated.
+* **RX marking.** §5.5. The engine strips the IV *and* the MIC, and the driver
+  marks the frame `RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED` (`rx.c:506`), so
+  mac80211 leaves `ieee80211_rx_h_decrypt()` before its crypto layer and
+  crosses `ieee80211_rx_h_michael_mic_verify()` through the
+  `MMIC_STRIPPED | IV_STRIPPED` branch (`net/mac80211/wpa.c:117`). The MIC of a
+  TKIP frame is therefore **never verified** and no `RX_FLAG_MMIC_ERROR` is
+  produced (the hardware reports no MIC status; the RX descriptor's `RxResult`
+  only says whether the engine ran), and no replay check happens either
+  (`update_iv` lives in the branch mac80211 skips). This is vendor parity
+  (`smac/dev.c:2854`, `:5152`), at the price of the Michael countermeasures:
+  the 32-bit ICV is the only integrity check left on a TKIP frame. Whether the
+  engine checks the Michael MIC internally is unknown (`todo.md`).
 * **Per-frame signal (measured 2026-12, RK322x).** The RX descriptor does say
   whether the engine ran: decrypted frames arrive with the station's `wsid`
   and `RxResult 0x2a`, untouched ones with `wsid 15` (bound to no WSID) and
@@ -1259,8 +1272,13 @@ Hardware validation status: **partial**.
   inherent class of the previous bullet. `rx_prot_sw` stayed at 8 (the 4-way
   handshake, before the keys are armed).
 * **Still open.** The AP where `hw_decrypt=1` loses all protected RX
-  (`todo.md`), and TKIP as a *pairwise* cipher (WPA-TKIP only, plan test 3).
-  WPA2/WPA1 matrix of §8 still to run.
+  (`todo.md`), TKIP as a *pairwise* cipher (WPA-TKIP only, plan test 3 — the
+  group key above is the confirmed half), the unverified TKIP MIC above, and
+  the WPA2/WPA1 matrix of §8. There is deliberately **no per-cipher module
+  parameter**: TKIP is offloaded whenever `hw_decrypt` is on, and the
+  `hw_decrypt_tkip` (default off, "vendor parity") idea was dropped — the
+  measured group path works, and the MIC gap it claimed to mitigate is not a
+  cipher-switch problem (`todo.md`).
 
 ## 6. Per-revision support
 
@@ -1339,10 +1357,12 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
    the TX drain has its own `d->tx_wq` and never delivers to mac80211.
    The vendor's TX/RX `kthread`s, tasklets and `USE_THREAD_TX` machinery are
    not ported.
-8. **Logging.** Dynamic debug only (`dev_dbg`/`pr_debug`), one line per phase,
-   `ssv6xxx_ng: <phase>: ...` prefix, `print_hex_dump()` for the efuse map,
-   the firmware image and the RX/TX descriptor ring at map time. No bare
-   `printk`; the vendor has 75. The register-window accesses (`read_reg()`,
+8. **Logging.** One info-level line per phase for the seven facts that make a
+   `dmesg` self-explanatory (item 24, §8.2), everything else through dynamic
+   debug (`dev_dbg`/`pr_debug`), `ssv6xxx_ng: <phase>: ...` prefix, and
+   `print_hex_dump_debug()` — never `print_hex_dump()` — for the efuse map and
+   the firmware image. No bare `printk`; the vendor has 75. The register-window
+   accesses (`read_reg()`,
    `write_reg()`) log address, value and length at `dev_dbg` and failures at
    `dev_err`; they are low-rate (one per register, not per frame), so enabling
    the module does not flood dmesg. The high-rate paths stay quiet by design:
@@ -1376,10 +1396,7 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
     stopped — exact, `flow_ctrl_status` is `fc_lock`-protected; `txq_full_stops` =
     `tx_pending` hit `MAX_TX_Q_LEN`, per-AC watermark), TX stall reports
     (`tx_stalls`: samples emitted by the stall probe while a queue stayed
-    non-empty and no drain round moved a frame, §5.3), a reprogrammed
-    `REG_INT_MASK` found by the RX gap check (`mask_lost`, §5.5) — zero means
-    the card held the byte the driver wrote and the missing assert was the
-    firmware dozing, not a lost mask,
+    non-empty and no drain round moved a frame, §5.3),
     the bus error counters (`reg_err`, `byte_err`, `sram_err`, `frame_err_tx`,
     `frame_err_rx`: one per transfer class, bumped in the failure branch of the
     matching helper in `sdio.c`, §5.1) and `bus_err_streak`, the
@@ -1436,10 +1453,9 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
     where the SDIO spec allows no CMD53 (only the data/register windows at
     0x10000/0x10020 accept it). The burst path and its probe-time golden
     check were removed; what remains of the attempt is structural: the drain
-    consumes one snapshot per step, and the RX-gap bookkeeping and the
-    supervision's doorbell no longer issue their own `CARD_PKT_LEN` reads
-    (the length travels with the snapshot / is passed to `rx_kick()`), so
-    the diagnostic costs no extra bus traffic.
+    consumes one snapshot per step, and no other path issues a `CARD_PKT_LEN`
+    read of its own (the length travels with the snapshot), so the drain costs
+    no extra bus traffic.
 16. **No `struct ieee80211_sta *` is retained past the callback that handed
     it over.** `.tx()` captures the `d->sta[]` slot index into `skb_info`/
     `ampdu_hdr` (a frame can sit parked in TX flow control far longer than
@@ -1465,8 +1481,8 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
     `IEEE80211_AMPDU_TX_START_IMMEDIATE` instead.
 19. **Sleeping waits instead of busy-waits** where the context allows it
     (probe, `->start`, `->config`): `mdelay(50)` after INIT_CALI, the 1 ms
-    channel-lock retry delay, the 20 ms after the host clock switch and the
-    10 ms PMU-wakeup pulse run through `msleep()`/`usleep_range()`. The
+    channel-lock retry delay and the 10 ms PMU-wakeup pulse run through
+    `msleep()`/`usleep_range()`. The
     intervals are unchanged; only the CPU burn is gone.
 20. **The patched PHY/RF tables are per device.** The vendor keeps
     `phy_setting`, `asic_rf_setting`, `phy_info_tbl` and `init_iqk_cfg` as one
@@ -1500,15 +1516,30 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
     export is dead code without it — `debugfs_create_file()` is then a stub
     returning `ERR_PTR(-ENODEV)`, leaving the `DEFINE_SHOW_ATTRIBUTE()` show
     callback and fops unused — so `debugfs.o` is not built at all and
-    `debugfs.h` provides no-op stubs.
-    The vendor has no debugfs entry; leaving ours to the wiphy teardown would
-    keep `->private` pointing at a device that is about to be freed.
-    `debugfs_remove()` waits for readers inside the seq_file callbacks, so no
-    read can start afterwards, but a file descriptor opened *before* the
-    removal and read *after* it still reaches the show callback with the stale
-    pointer (debugfs does not null it out). Closing that window needs a
-    refcounted `seq_file` owned by the driver: out of scope for a bring-up
-    aid, documented rather than half-fixed.
+    `debugfs.h` provides no-op stubs. The vendor has no debugfs entry.
+    The removal is explicit for legibility, not for safety: `wiphy_unregister()`
+    would remove the same file through
+    `debugfs_remove_recursive(rdev->wiphy.debugfsdir)`
+    (`net/wireless/core.c:1340`) inside `ieee80211_unregister_hw()`, still
+    before `ieee80211_free_hw()` frees the private data. Doing it here keeps the
+    file available exactly as long as the device is, next to
+    `d->registered = false`.
+    No `seq_file` of our own and no driver-side refcount are needed, because
+    debugfs protects the fops for as long as an fd exists:
+    `debugfs_create_file()` installs a proxy (`fs/debugfs/file.c:483-491`)
+    whose `full_proxy_open_regular()` holds the `debugfs_file_get()` reference
+    and `fops_get()`s the module for the fd's lifetime (`file.c:434-481`);
+    `full_proxy_read()` calls `debugfs_file_get()` *before* the real fops and
+    returns `-EIO` once the dentry is unlinked (`file.c:337-346`, `131-141`), so
+    the show callback is unreachable after the removal; `debugfs_remove()`
+    drains `fsd->active_users` first (`inode.c:779-789`, `695-759`); and
+    `full_proxy_release()` runs the real `release` unconditionally
+    (`file.c:413-431`) to free the `single_open()` state (`fs/seq_file.c:611-618`).
+    `m->private` is left dangling by debugfs, but nothing dereferences it after
+    the removal — that shape was only reachable on pre-5.8 kernels, before the
+    proxy and the removal wait. The protection is opt-out: registering this
+    file through `debugfs_create_file_unsafe()` or with raw fops would make the
+    staleness the driver's problem again.
 
 23. **A-MPDU containers are sized on the firmware's free pages, not only on the
     static pool.** The vendor's `SSV_GET_MAX_AMPDU_SIZE()` is
@@ -1538,12 +1569,48 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
     wedge has not recurred on hardware, `tx_stalls` stays 0 and the probe has
     nothing to sample.
 
+24. **Seven info-level lines, everything else dynamic-debug only.** The vendor
+    logs nothing useful by default (75 bare `printk()` calls, one `dev_dbg` in
+    the whole driver) and its efuse/init dumps are unconditional `printk()`, so
+    a production `dmesg` is either silent or unreadable. Here the split is
+    fixed: `chip:`, `efuse:`, `mac:` and `phy:` in probe, `firmware:` and
+    `ifup: done` in `->start`, `ifdown: done` in `->stop` — one line each, one
+    fact each, so `dmesg` alone identifies the part, its revision, the address
+    it uses, the RF configuration it programmed and the firmware that booted
+    (§8). Everything else — every register/SRAM access, the RX/TX rings, the
+    A-MPDU state machine, the stall probe, and both hex dumps — is `dev_dbg()`
+    or `print_hex_dump_debug()`. The dumps in particular must not use
+    `print_hex_dump()`: it writes to the ring buffer at `KERN_DEBUG` and shows
+    up in `dmesg` with dynamic debug off, which is exactly what a dump must not
+    do. The vendor has no equivalent of any of these lines.
+
+25. **The SDIO bus clock belongs to the SDIO stack, not to the driver.** The
+    vendor sets it itself: `ssv6xxx_set_sdio_clk()` pokes `host->ios.clock`
+    and calls `host->ops->set_ios()` straight into the host controller — 25
+    MHz during the firmware download, 50 MHz afterwards
+    (`hwif/sdio/sdio.c:1067`, called from probe,
+    `ssv6xxx_sdio_load_firmware()` and `ssv6xxx_high_sdio_clk()`), with a
+    `msleep(20)` after each change. That pokes past the mmc core, which keeps
+    its own `ios` state (bus timing, drive strength, re-tuning/phase
+    requirements, the host’s real limits) and never learns the clock changed,
+    so it is not done here: the card runs at whatever the SDIO stack
+    negotiated (DT `max-frequency` / the mmc host configuration) and the
+    driver only reads it back for the `ifup: done` line
+    (`ssv6xxx_ng_bus_clock()`). Consequence to keep in mind: the firmware
+    download also runs at that clock, where the vendor ran it at 25 MHz — if
+    a download fails on a board whose host runs faster than the boot path
+    tolerates, lower `max-frequency` in the DT rather than reintroducing the
+    poke.
+
 ## 8. Verification
 
-* `./build.sh tests` — 277 assertions in `ssv6xxx-ng/tests/test_main.c`
-  (282 with `-f` over the real image):
+* `./build.sh tests` — 303 assertions in `ssv6xxx-ng/tests/test_main.c`
+  (312 with `-f` over the real image):
   firmware layout/checksum golden values (including the real 81176-byte
-  image), rate mapping both ways (`rate_hw_to_mac` for RX and
+  image) and the identification strings it carries (`V7.6.0`,
+  `Nov  6 2017`, `09:17:27`), plus `ssv6xxx_ng_fw_ident()` behaviour on an
+  image without the markers, on one with no build stamp, and on every prefix
+  of a synthetic image (the scan must stay inside the length it was given), rate mapping both ways (`rate_hw_to_mac` for RX and
   `rate_hw_to_tx` for the tx status chain, with its `IEEE80211_TX_RC_*`
   encoding), `frame_hdrlen()` combinations,
   `non_ht`/`ht` frame durations, efuse decoding (blank map, R-cal + MAC,
@@ -1587,7 +1654,9 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
   protocol floor, not a driver inefficiency (§5.1).
 * On-target acceptance (RK322x, `dmesg -n 8`,
   `echo 'module ssv6xxx_ng +p' > /proc/dynamic_debug/control`):
-  `modprobe` → probe/identity/efuse logs; `iw phy` shows 1–14 and HT20
+  `modprobe` → the four info-level identity lines (`chip:`, `efuse:`, `mac:`,
+  `phy:`, §8.2) and nothing else; `ip link set up` → `firmware:` and
+  `ifup: done`, `ip link set down` → `ifdown: done`; `iw phy` shows 1–14 and HT20
   MCS0–7; `iw dev wlan0 scan` with plausible dBm; `wpa_supplicant` WPA2-PSK,
   DHCP, `ping -f` + `iperf3` with the interface staying up (there is no
   host-side watchdog to restart it, §5.6); `ifconfig
@@ -1601,8 +1670,11 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
      ways; `dmesg` shows `sec: pairwise key`/`sec: group key` installs and
      `sec: WSID op` messages, and no decrypt-failure garbage in the traffic;
   2. same network with `hw_decrypt=0`: identical behaviour, no `sec:` lines;
-  3. WPA1/TKIP network with `hw_decrypt=1`: association and traffic (MIC is
-     engine-stripped and unverified, §5.8);
+  3. WPA1/TKIP network with `hw_decrypt=1`: association and traffic, the
+     *pairwise* TKIP path (the group key is already confirmed on a mixed-mode
+     AP, §5.8). The MIC is engine-stripped and unverified — no MIC-failure
+     countermeasures and no replay check: a documented tradeoff, not a test
+     outcome;
   4. `wpa_cli reassociate` and a deauth/reconnect: `DISABLE_KEY` resets the
      SCRT types to `ME_NONE` and the next association re-installs cleanly;
   5. WEP network with `hw_decrypt=1`: mac80211 software crypto still works
@@ -1673,7 +1745,6 @@ ordered-workqueue two-stage RX refactor):
 | `ampdu: ADR_BA_CTRL = 0xb (TA <mac> tid N ssn N)` | RX BA session programmed (`RX_START`). |
 | `ampdu: RC report wsid N (mac): M MPDUs, A acked, T attempts at rate R, ack_signal 0x…` | the firmware answered `SOC_EVT_RC_MPDU_REPORT` (at most one per station per 40 ms, §5.7) with its counters for the **interval** since the previous report: `M` MPDUs, `A` acked, `T` transmissions at firmware rate `R` (measured 2026-12: 24–55 MPDUs, `M == A`, `T` 0–8 above `M`, one report per ~51 ms). **Diagnostic only**: the frame was already completed on its SDIO write. `ack_signal` is printed raw because it decodes to nothing. The event id also proves the `SOC_EVT_*` enumeration is not shifted (`host event 2`). |
 | `rx: host event N (NAME) seq S len L` | one line per firmware `HOST_EVENT`, before any dispatch: `N` is `evt->h_event`, `NAME` its symbol from `regs/ssv6200_common.h` (`unknown` when no branch handles it), `S` the firmware's event sequence number, `L` the event length. **The only way to learn which events this firmware sends at all** — in particular whether any of the unhandled enumeration values (`GET_REG_RESP`, `LOG`, `USER_END`, and `NOA`/`CMD_RESP`/`SCAN_RESULT`/`DEAUTH` in a build that defines them) ever appears. Events are sparse, so turning the module's dynamic debug on does not flood the ring. |
-| `sdio: INT_MASK reads back 0xNN, wrote 0xNN (INT_RX masked in the register): re-programming it` | the RX gap check found the card's Fn1 interrupt mask reprogrammed behind the driver (§5.5, `mask_lost`): the cached write would have been skipped forever, so this is both the diagnosis and the repair. The `INT_RX` state in the register distinguishes a mask reset (`masked`) from a reset that happened to keep RX (`enabled`). |
 | `hci: TX stalled NNNNms (probe K/10): pages U/U ids U/U txq0..3 U/U/U/U txq4 U (id threshold U)` | the stall probe sampled a drain that has made no progress for ~1 s with frames still queued (§5.3). `pages`/`ids` are the firmware's own use counters from `ADR_TX_ID_ALL_INFO`/`_INFO2` and `txqN` the room it reports per queue. **Rising `pages` across samples = page leak (firmware never released them); constant `pages` with `ids` at the threshold = ID leak; both frozen with the backlog growing = the firmware stopped draining altogether.** |
 | `hci: backlog A/B/C/D/E frames, hci_start N` | the per-hardware-queue backlog at the same sample; a queue with a backlog and 0 written frames is where the drain is stuck. |
 | `hci: qN held back: N bytes need P pages, have pages U ids U qleft U budget U` | `dev_dbg` (needs `dynamic_debug` on the module): *why* `hci_xmit()` stopped while a stall is in progress — firmware pages, IDs, per-queue space, or the `tx_burst_pages` budget (the last is the normal pacing path). |
@@ -1695,3 +1766,27 @@ vendor's "aggregate in time" rule) and when the peer's window is still filling;
 a steady stream of 1-MPDU aggregates with a low `iperf3` throughput means the
 frames are not queueing up. Raise the offered load (two parallel streams) before
 concluding anything.
+
+### 8.2 Reading the default log (info level)
+
+With dynamic debug off, one `modprobe` → `ip link set up` → `ip link set down`
+cycle prints exactly seven lines (`sdio.c`, `efuse.c`, `init.c`, `firmware.c`,
+`main.c`), eight on a part with a blank efuse:
+
+| Line | Meaning |
+|---|---|
+| `chip: <rev> (identity 0x…), id '<16 chars>', tag 0x…` | revision ops in use (resolved from the efuse chip identity, §6), the `ADR_CHIP_ID_3..0` ASCII factory tag and the 64-bit `ADR_IC_TIME_TAG_0/1` IC lot/timestamp |
+| `efuse: mac <addr>, r_cal 0x… sar 0x… xtal_off 0x… txp1 0x… txp2 0x…` | the decoded efuse map, i.e. what the part was calibrated with (`cfg.r_calbration_result`/`sar_result`/`crystal_frequency_offset`/`tx_power_index_1/2`). All zeros means the map carries no calibration; a blank efuse additionally prints `efuse: blank map, no MAC or calibration data` before the `chip:` line |
+| `mac: <addr> (efuse\|module parameter\|vendor default)` | the address the interface actually uses and where it came from (§3) |
+| `phy: crystal N MHz, <DCDC\|LDO> regulator, TX gain gn/b N/N[(chip default)], TX_SCALE 11b 0x… 11b_0d5 0x… 11g 0x… 11g_0d5 0x…, default channel N` | what `init_hw()` programmed: `TX_SCALE` is the four bytes of `ADR_TX_GAIN_FACTOR` (`GET_TX_SCALE_*`), the revision default with the `tx_gain_gn`/`tx_gain_b` rows applied. The per-band efuse offset (`txp1` ≤ ch 7, `txp2` above) is added per channel at debug level, `phy: ch N locked (vtune 0x…), TX gain offset …` |
+| `firmware: '<name>' V7.6.0 built Nov  6 2017 09:17:27, N bytes, checksum 0x…` | what was downloaded and self-checked; the identification is parsed out of the image (§5.2) and the line drops that part if a build has no strings |
+| `ifup: done, firmware v16380, channel N, bus N Hz` | the version that actually booted (the gate in §5.2 accepted it), the tuned channel and the SDIO clock it ended up on |
+| `ifdown: done, channel N` | the channel the radio was still tuned to when `->stop` ran |
+
+Everything else needs `echo 'module ssv6xxx_ng +p' > /proc/dynamic_debug/control`:
+register/SRAM/frame traffic, the A-MPDU state machine (§8.1), the stall probe,
+the per-channel `phy:` lines (one per channel change, so silent by default —
+a scan sweeps 13 of them), and the two hex dumps (efuse map, firmware image).
+The dumps are `print_hex_dump_debug()` on purpose: `print_hex_dump()` writes to
+the ring buffer at `KERN_DEBUG` and *does* show up in `dmesg` with dynamic debug
+off.

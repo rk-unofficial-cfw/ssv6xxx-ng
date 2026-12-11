@@ -139,7 +139,8 @@ int ssv6xxx_ng_efuse_read(struct ssv6xxx_ng_dev *d)
 		 * upper byte with a zero first byte would be a programmed map
 		 * whose walk fails cleanly below, not a blank efuse).
 		 */
-		dev_dbg(d->dev, "ssv6xxx_ng: efuse: blank map\n");
+		dev_info(d->dev, "ssv6xxx_ng: efuse: blank map, no MAC or "
+			 "calibration data\n");
 		/* Blank efuse: nothing to decode, no MAC. */
 		ret = 0;
 		goto restore;
@@ -157,24 +158,19 @@ int ssv6xxx_ng_efuse_read(struct ssv6xxx_ng_dev *d)
 		memcpy(&map[i * 4], &word, sizeof(word));
 	}
 
-	print_hex_dump(KERN_DEBUG, "ssv6xxx_ng: efuse: ", DUMP_PREFIX_OFFSET,
-		       16, 1, map, sizeof(map), true);
+	print_hex_dump_debug("ssv6xxx_ng: efuse: ", DUMP_PREFIX_OFFSET, 16, 1,
+			     map, sizeof(map), true);
 
 	content_len = ssv6xxx_ng_parse_efuse(map, sizeof(map), &efuse);
 	if (content_len) {
+		d->sh.cfg.r_calbration_result = efuse.r_calibration;
+		d->sh.cfg.sar_result = efuse.sar;
 		d->sh.cfg.crystal_frequency_offset = efuse.crystal_freq_offset;
 		d->sh.cfg.tx_power_index_1 = efuse.tx_power_index_1;
 		d->sh.cfg.tx_power_index_2 = efuse.tx_power_index_2;
 		if (efuse.mac_valid && is_valid_ether_addr(efuse.mac))
 			memcpy(d->sh.cfg.maddr[0], efuse.mac, ETH_ALEN);
 	}
-
-	dev_dbg(d->dev,
-		"ssv6xxx_ng: efuse: identity 0x%08x r_cal 0x%02x sar 0x%02x "
-		"xtal_off 0x%02x txp1 0x%02x txp2 0x%02x mac %pM\n",
-		d->sh.cfg.chip_identity, efuse.r_calibration, efuse.sar,
-		efuse.crystal_freq_offset, efuse.tx_power_index_1,
-		efuse.tx_power_index_2, efuse.mac);
 
 	/* Bring the efuse block back to its idle state. */
 	ret = ssv6xxx_ng_write_reg(d, SSV_EFUSE_ACCESS_ENABLE,
@@ -198,21 +194,23 @@ int ssv6xxx_ng_efuse_select_mac(struct ssv6xxx_ng_dev *d)
 	static const u8 pseudo_mac[ETH_ALEN] = {
 		0x00, 0x33, 0x33, 0x33, 0x33, 0x33
 	};
+	const char *source;
 
 	if (param_mac && is_valid_ether_addr(param_mac)) {
-		dev_dbg(d->dev, "ssv6xxx_ng: mac: from module parameter\n");
 		memcpy(d->sh.cfg.maddr[0], param_mac, ETH_ALEN);
+		source = "module parameter";
 	} else if (is_valid_ether_addr(d->sh.cfg.maddr[0])) {
-		dev_dbg(d->dev, "ssv6xxx_ng: mac: from efuse\n");
+		source = "efuse";
 	} else {
-		dev_dbg(d->dev, "ssv6xxx_ng: mac: vendor default %pM\n",
-			pseudo_mac);
 		memcpy(d->sh.cfg.maddr[0], pseudo_mac, ETH_ALEN);
+		source = "vendor default";
 	}
 
 	ssv6xxx_ng_addr_increase_copy(d->sh.cfg.maddr[1], d->sh.cfg.maddr[0]);
 
 	memcpy(d->mac, d->sh.cfg.maddr[0], ETH_ALEN);
+
+	dev_info(d->dev, "ssv6xxx_ng: mac: %pM (%s)\n", d->mac, source);
 
 	return 0;
 }

@@ -200,13 +200,30 @@ Still missing:
 * Bus batching (merging CMD52s, fewer resource reads per TX drain) is a
   measurement-driven change, not an obvious win — the drain already reads
   `ADR_TX_ID_ALL_INFO` once per round.
-* **The debugfs stats file is not refcounted.** It is removed explicitly before
-  `ieee80211_unregister_hw()` (spec.md §7.22) and `debugfs_remove()` waits for
-  readers already inside the callbacks, but an fd opened *before* the removal
-  and read *after* it still reaches the show callback with a `->private` on
-  freed memory. Closing that window needs a `seq_file` owned and refcounted by
-  the driver instead of `DEFINE_SHOW_ATTRIBUTE` over the device pointer: out of
-  scope for a bring-up aid.
+* **The debugfs stats file needs no refcount of its own — checked against
+  `fs/debugfs/`, nothing to do.** An earlier note here claimed that an fd
+  opened *before* `debugfs_remove()` and read *after* it still reaches the show
+  callback with a `->private` on freed memory. In the vendored 7.3.4 tree
+  debugfs closes that window itself: `debugfs_create_file()` installs
+  `debugfs_full_proxy_file_operations` (`fs/debugfs/file.c:483-491`) because
+  the fops has an `->open`; `full_proxy_open_regular()` holds the
+  `debugfs_file_get()` reference and `fops_get()`s the module for the lifetime
+  of the fd (`file.c:434-481`); every `read(2)` goes through
+  `full_proxy_read()`, which calls `debugfs_file_get()` *before* the real fops
+  (`file.c:337-346`) and gets `-EIO` once the dentry is unlinked
+  (`__debugfs_file_get()`, `file.c:131-141`), so the show callback is never
+  reached after removal; `debugfs_remove()` waits for readers already inside
+  (`inode.c:779-789` → `remove_one()` → `__debugfs_file_removed()`,
+  `inode.c:695-759`, draining `fsd->active_users`); and
+  `full_proxy_release()` runs the real `release` unconditionally
+  (`file.c:413-431`, required: `single_release()` frees the `seq_operations`,
+  `fs/seq_file.c:611-618`). `m->private` does stay dangling, but nothing
+  dereferences it. The old claim described pre-5.8 debugfs, where removal did
+  not wait and there was no proxy: revisit only if the kernel tree drops below
+  that. The rule that does survive is to keep this file on
+  `debugfs_create_file()`/`DEFINE_SHOW_ATTRIBUTE()` — registering it through
+  `debugfs_create_file_unsafe()` or raw fops opts out of that protection and
+  makes the staleness the driver's problem again.
 
 ### Performance work: done, and deliberately not done
 
@@ -340,9 +357,30 @@ if a board actually needs it:
   `set_key` returns `-EOPNOTSUPP` (so they are never `UPLOADED_TO_HARDWARE`) —
   the pair key needs the same shadow treatment the group key already has,
   re-written in `->start`; one `group_key_idx` cannot represent two live GTKs
-  during a rekey; TKIP is offloaded although the vendor never ships it in
-  hardware (`use_wpa2_only = 1` in every platform cfg) and nobody has validated
-  it.
+  during a rekey; TKIP is offloaded on both paths because `prepare_key()` does
+  not distinguish it from CCMP, while the vendor with `use_wpa2_only = 1`
+  (every platform cfg) routes TKIP to software crypto (`tkip_use_sw_cipher`,
+  `smac/dev.c:1464` and `:1598`) and never exercises `ME_TKIP` — a
+  configuration choice, not a hardware limit, since the group key is measured
+  working (test 2 below); the *pairwise* cipher is the half still unvalidated
+  (test 3).
+* **The TKIP MIC is never verified.** The engine strips IV *and* MIC and the
+  driver marks the frame `RX_FLAG_DECRYPTED | RX_FLAG_IV_STRIPPED`
+  (`rx.c:506`), so mac80211 leaves `ieee80211_rx_h_decrypt()` before its crypto
+  layer and crosses `ieee80211_rx_h_michael_mic_verify()` through the
+  `MMIC_STRIPPED | IV_STRIPPED` branch (`net/mac80211/wpa.c:117`), whose
+  contract is that the driver reports `RX_FLAG_MMIC_ERROR` on a MIC failure —
+  and nothing here can: `ssv6200_reg.h` carries no MIC-failure status, the RX
+  descriptor's `RxResult` only says whether the engine ran, and the vendor sets
+  the same two flags (`smac/dev.c:2854`, `:5152`) without ever reporting one.
+  Cost: no Michael countermeasures (no failure report, so no 60 s lockout and
+  rekey at the AP) and no replay check (`update_iv` sits in the branch mac80211
+  skips), leaving the 32-bit WEP ICV as the only integrity check on a TKIP
+  frame. Whether the engine checks the Michael MIC internally is **unknown**,
+  and the firmware cannot answer it — the crypto is the hardware SCRT block and
+  the firmware only ever sees decrypted frames. To settle it: capture a TKIP
+  downlink frame, flip one payload byte and reinject it; an engine that
+  verifies drops the frame, one that does not lets it reach the stack.
 
 ### Hardware decryption: validation plan
 
@@ -383,7 +421,7 @@ dmesg | grep -E 'sec: (rx|pairwise|group|WSID)'
 |---|---|---|
 | 1 | WPA2-CCMP, 11n — the known-good link | baseline: gated must be 0 for unicast. A gated frame here means the gate is too strict, not that the engine failed |
 | 2 | WPA/WPA2 mixed (pairwise CCMP, group TKIP) — **done 2026-12** | the engine decrypted the TKIP GTK frames (`rx_hw_dec_group_snap` 12), ping 0 % loss, `gated_sta` 0, `opaque` 0. `ME_TKIP` works for the group key; the vendor's `use_wpa2_only = 1` is a configuration choice, not a hardware limit |
-| 3 | WPA-TKIP only | the `ME_TKIP` path end to end. TKIP forces legacy (`mlme.c:6553`), so no A-MPDU confounder |
+| 3 | WPA-TKIP only — **to run** | the `ME_TKIP` path end to end as the *pairwise* cipher (the group key is already confirmed, row 2). TKIP forces legacy (`mlme.c:6553`), so no A-MPDU confounder |
 | 4 | WEP40 and WEP104 | not offloaded today (`prepare_key()` rejects them): does the engine do it at all, i.e. is porting it worth anything? |
 | 5 | AP reached through an extender/repeater or WDS/4-address | `addr2` ≠ BSSID: expected `no_sta`/`gated` 0. This test exists to kill the hypothesis, not to find a fix |
 | 6 | GTK rekey on, short interval | one `group_key_idx` slot: do group frames gate after the rekey? |
@@ -416,18 +454,28 @@ the miss is hardware/firmware side.
 
 **Code follow-ups once the cause is known.** Keep the descriptor check as an
 invariant and delete the software fallback on the decrypted path, or fix the
-WSID programming so `rx_hw_dec_gated` is structurally 0; add `hw_decrypt_tkip`
-(default off, vendor parity) until test 3 passes, so an unvalidated cipher is
-not exercised by default; port WEP only if test 4 shows the engine does it and
-somebody needs it.
+WSID programming so `rx_hw_dec_gated` is structurally 0; port WEP only if test
+4 shows the engine does it and somebody needs it. **No per-cipher
+`hw_decrypt_tkip` knob**: it was proposed here as "vendor parity, default off",
+but the group path is measured working (test 2), so a default of off would push
+a validated path into software crypto for no gain, and the real exposure — the
+unverified MIC — is untouched by a cipher switch. Run test 3 (pairwise TKIP)
+and record the result; only a real failure there justifies a knob, and one that
+defaults to **on**. If the reinjection experiment shows the engine does not check
+the Michael MIC, the honest choices are tolerating it (documented above) or
+sending TKIP to software crypto globally, not a knob that pretends to decide
+per cipher.
 
 * Why the firmware stops asserting DAT1 for staged RX frames after
   association until the host rings the `REG_INT_TRIGGER` doorbell (measured
   on hardware, ~2024: `ADR_INT_IRQ_STS`/`ADR_SDIO_IRQ_STS` all-zero in the
   gap, `CARD_PKT_LEN` holds one staged frame, stale `INT_STATUS` bits never
   assert DAT1; a doorbell wakes the firmware and it announces by itself but
-  occasionally misses frames again). Shipped model: 10 ms `rx_poll` with a
-  doorbell rate-limited to one per 500 ms (spec.md §5.5). **The
+  occasionally misses frames again). Shipped model until 2026-12: a 10 ms
+  `rx_poll` doorbelling at most once per 10 ms (spec.md §5.5) — **removed**:
+  the vendor has no such mechanism (ISR-only, `_do_rx()` gated on `INT_RX`,
+  one `REG_INT_TRIGGER` at HCI start) and RX here is ISR-driven again, so a
+  dozed frame waits for the firmware's next own assert. **The
   announcement is also the only safe read gate**: an experiment that gated
   the drain on `CARD_PKT_LEN` alone wedged the card — a CMD53 issued while
   the frame is mid-staging (scan channel change) times out and
@@ -436,9 +484,11 @@ somebody needs it.
   fix is finding the firmware-side setting that keeps the announcement
   armed across association — the firmware is a blob, so this likely means
   watching the vendor driver on the same board and diffing its runtime
-  register writes. **First check, now built in:** the supervision reads
-  `REG_INT_MASK` back on the gap path and counts `mask_lost` (spec.md §5.5).
-  The mask write is cached (an idempotent write is skipped) and never read
+  register writes. **First check, built in until 2026-12 and removed with the
+  supervision:** the poll read `REG_INT_MASK` back on the gap path and counted
+  `mask_lost` (spec.md §5.5) — the read-back is the check to re-add if the
+  hazard below ever shows; the root fix is the vendor's, an unconditional mask
+  write. The mask write is cached (an idempotent write is skipped) and never read
   back, while the vendor writes it unconditionally on every event — so if the
   firmware resets Fn1 registers when it dozes (it does after a download and
   after a PMU pulse, which is why those two paths invalidate the cache), the
@@ -453,8 +503,10 @@ somebody needs it.
   firmware. Nota di scala: `rx_poll_staged` (8043) conta *ogni* gap, uno
   ogni ~7 frame, e il 61% si risolve da solo in meno di 2 ms
   (`rx_gap_fast`) — è la normale latenza fra un frame e il successivo, non
-  un difetto. Restano i doze veri (751, l'1,3% dei frame) che il doorbell
-  copre: nessuna azione oltre a quella già in piedi.
+  un difetto. Restano i doze veri (751, l'1,3% dei frame), che il doorbell
+  copriva: dalla rimozione della supervisione (2026-12) quei frame aspettano
+  il successivo assert del firmware. Se ricompaiono stalli con `rx_work`
+  fermo e `rx_wq_lat` piatto, il doze è il primo sospetto (spec.md §5.5).
 * **Bidir wedge (2025-11, measured; fixed 2026-12)**: under simultaneous
   up+down iperf the
   uplink collapses (cwnd stuck ~54 KiB, ~0.4 s burst-stall periods,
@@ -551,8 +603,9 @@ with a doorbell; its `interface_reset()` was not vendor-parity (PMU pulse
 alone, no RX-flow reprogramming, no `SSV6XXX_HOST_CMD_PS`); the post-restart
 `->start()` skipped `init_mac()`; the restart leaked the station slots
 (WARN `mac80211 util.c:1745`, deauth every cycle). With the recovery
-disabled the card did not wedge at all — the doorbell supervision alone
-keeps it alive.
+disabled the card did not wedge at all — the doorbell supervision alone kept
+it alive while it existed (it has since been removed too, spec.md §5.5: RX
+is ISR-driven, nothing on the host wakes a dozing firmware).
 
 To revisit only with a different design, in this order:
 

@@ -225,6 +225,7 @@ int ssv6xxx_ng_set_channel(struct ssv6xxx_ng_dev *d, int ch)
 	bool lock_ok = false;
 	u32 lock_val = 0;
 	u32 regval = 0;
+	u32 tx_offset;
 
 	dev_dbg(d->dev, "ssv6xxx_ng: phy: setting channel %d\n", ch);
 
@@ -315,9 +316,28 @@ int ssv6xxx_ng_set_channel(struct ssv6xxx_ng_dev *d, int ch)
 				if (ret)
 					break;
 				ret = ssv6xxx_ng_rf_enable(d);
-				dev_dbg(d->dev,
-					"ssv6xxx_ng: phy: locked to channel "
-					"%d ([0xce010098]=0x%x)\n", ch, regval);
+				/*
+				 * Which factory offset the block at the end of
+				 * this function applies: index 1 on channels
+				 * 1..7, index 2 above (the vendor's split).
+				 */
+				tx_offset = ch <= 7 ? sh->cfg.tx_power_index_1 :
+						      sh->cfg.tx_power_index_2;
+				if (tx_offset)
+					dev_dbg(d->dev,
+						"ssv6xxx_ng: phy: ch %d locked "
+						"(vtune 0x%x), TX gain offset "
+						"0x%02x (efuse %s)\n", ch,
+						regval, tx_offset,
+						ch <= 7 ? "txp1" : "txp2");
+				else
+					dev_dbg(d->dev,
+						"ssv6xxx_ng: phy: ch %d locked "
+						"(vtune 0x%x), TX gain offset "
+						"none (efuse txp1/txp2 %u/%u)\n",
+						ch, regval,
+						sh->cfg.tx_power_index_1,
+						sh->cfg.tx_power_index_2);
 				d->hw_chan = ch;
 				lock_ok = true;
 				goto out;
@@ -573,6 +593,8 @@ static void ssv6xxx_ng_apply_tx_gain(struct ssv6xxx_ng_dev *d)
 				0xffff0000;
 		}
 		sh->phy_setting[i].data = data;
+		/* For the info-level PHY summary probe prints (sdio.c). */
+		sh->tx_power_setting = data;
 
 		dev_dbg(d->dev, "ssv6xxx_ng: phy: TX power setting 0x%08x\n",
 			data);

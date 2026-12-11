@@ -694,9 +694,71 @@ static void test_firmware_image(const char *path)
 			CHECK_EQ((u32)SSV6XXX_NG_FW_VERSION, lit,
 				 "SSV6XXX_NG_FW_VERSION matches the image");
 		}
+
+		/*
+		 * The image identifies itself through its own printf literals
+		 * ("OS version: %s" and "%s FW built at %s %s"); these are the
+		 * strings the driver prints at info level, so pin them.
+		 */
+		{
+			struct ssv6xxx_ng_fw_ident ident;
+
+			CHECK(ssv6xxx_ng_fw_ident(img, (size_t)size, &ident),
+			      "shipped image identification");
+			CHECK(!strcmp(ident.version, "V7.6.0"),
+			      "shipped image version '%s'", ident.version);
+			CHECK(!strcmp(ident.date, "Nov  6 2017"),
+			      "shipped image build date '%s'", ident.date);
+			CHECK(!strcmp(ident.time, "09:17:27"),
+			      "shipped image build time '%s'", ident.time);
+		}
 	}
 
 	free(img);
+}
+
+/*
+ * The identification scan is anchored on the literals, not on offsets: an image
+ * that does not carry them must report nothing instead of reading garbage, a
+ * version without a build stamp is still usable, and every read stays inside
+ * the length it was given.
+ */
+static void test_fw_ident(void)
+{
+	static const char full[] =
+		"code\0OS version: %s\n\0V9.9.9\0%s FW built at %s %s\n\0X1\0"
+		"Dec 31 2030\000" "23:59:59\0code";
+	static const char no_build[] = "OS version: %s\n\0V1.2.3\0code";
+	static const char no_version[] = "%s FW built at %s %s\n\0X1\0"
+		"Dec 31 2030\000" "23:59:59\0";
+	struct ssv6xxx_ng_fw_ident ident;
+	size_t i;
+
+	CHECK(ssv6xxx_ng_fw_ident((const u8 *)full, sizeof(full), &ident),
+	      "synthetic image identification");
+	CHECK(!strcmp(ident.version, "V9.9.9"), "synthetic version '%s'",
+	      ident.version);
+	CHECK(!strcmp(ident.date, "Dec 31 2030"), "synthetic date '%s'",
+	      ident.date);
+	CHECK(!strcmp(ident.time, "23:59:59"), "synthetic time '%s'",
+	      ident.time);
+
+	/* Version alone: the build stamps are optional, the version is not. */
+	CHECK(ssv6xxx_ng_fw_ident((const u8 *)no_build, sizeof(no_build),
+				  &ident), "version without build stamp");
+	CHECK(!strcmp(ident.version, "V1.2.3"), "buildless version '%s'",
+	      ident.version);
+	CHECK(!ident.date[0] && !ident.time[0], "buildless date/time are empty");
+
+	CHECK(!ssv6xxx_ng_fw_ident((const u8 *)no_version, sizeof(no_version),
+				   &ident), "build stamp without version");
+	CHECK(!ssv6xxx_ng_fw_ident(NULL, 0, &ident), "null image");
+	CHECK(!ssv6xxx_ng_fw_ident((const u8 *)full, 0, &ident),
+	      "empty image");
+
+	/* Truncated in the middle of every prefix: no out-of-bounds read. */
+	for (i = 0; i < sizeof(full) - 1; i++)
+		ssv6xxx_ng_fw_ident((const u8 *)full, i, &ident);
 }
 
 /*
@@ -856,6 +918,7 @@ int main(int argc, char **argv)
 
 	test_fw_arithmetic();
 	test_fw_checksum();
+	test_fw_ident();
 	test_rate_mapping();
 	test_hdrlen();
 	test_txtime();

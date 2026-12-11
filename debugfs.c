@@ -48,11 +48,6 @@ static int ssv6xxx_ng_stats_show(struct seq_file *m, void *unused)
 	seq_printf(m, "ba_acked %lld\n", atomic64_read(&s->ba_acked));
 	seq_printf(m, "ba_retry %lld\n", atomic64_read(&s->ba_retry));
 	seq_printf(m, "ba_beyond %lld\n", atomic64_read(&s->ba_beyond));
-	seq_printf(m, "rx_poll_staged %lld\n", atomic64_read(&s->rx_poll_staged));
-	seq_printf(m, "rx_gap_fast %lld\n", atomic64_read(&s->rx_gap_fast));
-	seq_printf(m, "rx_gap_slow %lld\n", atomic64_read(&s->rx_gap_slow));
-	seq_printf(m, "rx_gap_doze %lld\n", atomic64_read(&s->rx_gap_doze));
-	seq_printf(m, "rx_poll_kicked %lld\n", atomic64_read(&s->rx_poll_kicked));
 	seq_printf(m, "rx_wq_lat_n %lld\n", atomic64_read(&s->rx_wq_lat_n));
 	seq_printf(m, "rx_wq_lat_ns %lld\n", atomic64_read(&s->rx_wq_lat_ns));
 	seq_printf(m, "rx_wq_lat_gt5ms %lld\n", atomic64_read(&s->rx_wq_lat_gt5ms));
@@ -63,7 +58,6 @@ static int ssv6xxx_ng_stats_show(struct seq_file *m, void *unused)
 	seq_printf(m, "fc_stopped_ns %lld\n", atomic64_read(&s->fc_stopped_ns));
 	seq_printf(m, "txq_full_stops %lld\n", atomic64_read(&s->txq_full_stops));
 	seq_printf(m, "tx_stalls %lld\n", atomic64_read(&s->tx_stalls));
-	seq_printf(m, "mask_lost %lld\n", atomic64_read(&s->mask_lost));
 	seq_printf(m, "rx_work_ns %lld\n", atomic64_read(&s->rx_work_ns));
 	seq_printf(m, "rx_deliver_ns %lld\n", atomic64_read(&s->rx_deliver_ns));
 	seq_printf(m, "tx_work_ns %lld\n", atomic64_read(&s->tx_work_ns));
@@ -89,13 +83,15 @@ void ssv6xxx_ng_debugfs_init(struct ssv6xxx_ng_dev *d)
 }
 
 /*
- * Must run before the private data goes away. debugfs_remove() also waits for
- * readers that are inside the seq_file callbacks, so no new read can start
- * afterwards; a file descriptor opened *before* the removal and read *after*
- * it still reaches ssv6xxx_ng_stats_show() with a stale ->private (debugfs does
- * not null it out on removal). Closing that window needs a refcounted seq_file
- * owned by the driver, which is out of scope: the file is a bring-up aid, and
- * removing the module with a stats file held open is a self-inflicted race.
+ * Explicit for legibility, not for safety: wiphy_unregister() would remove this
+ * file through debugfs_remove_recursive() on the wiphy directory anyway, still
+ * before ieee80211_free_hw(). debugfs itself keeps the read path safe for as
+ * long as an fd exists: debugfs_create_file() installs a proxy that holds the
+ * debugfs_file_get() reference and fops_get()s the module (fs/debugfs/file.c),
+ * every read calls debugfs_file_get() before the fops and returns -EIO on an
+ * unlinked dentry, and debugfs_remove() waits for the readers already inside.
+ * ->private is left dangling but unreachable, here because this file goes
+ * through debugfs_create_file() and not the _unsafe() variant.
  */
 void ssv6xxx_ng_debugfs_exit(struct ssv6xxx_ng_dev *d)
 {

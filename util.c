@@ -87,6 +87,115 @@ u32 ssv6xxx_ng_fw_checksum(const u8 *data, size_t size)
 
 
 /* ------------------------------------------------------------------------ */
+/* Firmware identification strings                                          */
+/* ------------------------------------------------------------------------ */
+
+/* Both are printf literals of the image itself; see ssv6xxx_ng_fw_ident(). */
+static const char fw_ident_version_marker[] = "OS version: ";
+static const char fw_ident_build_marker[] = "FW built at ";
+
+/* Versions and build stamps are plain ASCII; anything else is code or padding. */
+static bool fw_ident_printable(u8 c)
+{
+	return c >= 0x20 && c < 0x7f;
+}
+
+/* Bounded memmem(): the image is a raw load, not a NUL-terminated buffer. */
+static const u8 *fw_ident_find(const u8 *img, size_t len, const char *needle)
+{
+	size_t nlen = strlen(needle);
+	size_t i;
+
+	if (!nlen || len < nlen)
+		return NULL;
+
+	for (i = 0; i + nlen <= len; i++) {
+		if (!memcmp(img + i, needle, nlen))
+			return img + i;
+	}
+
+	return NULL;
+}
+
+/*
+ * Read the next printable C-string at or after *pos, skipping the padding in
+ * between, and leave *pos on the terminating NUL. A string longer than
+ * @outsize is truncated instead of rejected: the caller only prints it.
+ */
+static bool fw_ident_string(const u8 *img, size_t len, size_t *pos,
+			    char *out, size_t outsize)
+{
+	size_t i = *pos, n = 0;
+
+	while (i < len && !fw_ident_printable(img[i]))
+		i++;
+
+	while (i < len && fw_ident_printable(img[i])) {
+		if (n + 1 < outsize)
+			out[n++] = (char)img[i];
+		i++;
+	}
+
+	out[n < outsize ? n : outsize - 1] = '\0';
+	*pos = i;
+
+	return n > 0;
+}
+
+/*
+ * Skip the remainder of the printf literal the marker was found in, so the next
+ * printable run is the literal's first argument and not the literal itself.
+ */
+static void fw_ident_skip_literal(const u8 *img, size_t len, size_t *pos)
+{
+	while (*pos < len && img[*pos] != '\0')
+		(*pos)++;
+}
+
+bool ssv6xxx_ng_fw_ident(const u8 *img, size_t len,
+			 struct ssv6xxx_ng_fw_ident *out)
+{
+	const u8 *marker;
+	char target[16];
+	size_t pos;
+
+	if (!out)
+		return false;
+
+	memset(out, 0, sizeof(*out));
+	if (!img || !len)
+		return false;
+
+	marker = fw_ident_find(img, len, fw_ident_version_marker);
+	if (!marker)
+		return false;
+
+	pos = (size_t)(marker - img);
+	fw_ident_skip_literal(img, len, &pos);
+	if (!fw_ident_string(img, len, &pos, out->version, sizeof(out->version)))
+		return false;
+
+	/*
+	 * The build literal takes three arguments - the firmware target, the
+	 * date and the time - so the first one is read and dropped. Missing
+	 * build strings only cost the date, not the version.
+	 */
+	marker = fw_ident_find(img, len, fw_ident_build_marker);
+	if (!marker)
+		return true;
+
+	pos = (size_t)(marker - img);
+	fw_ident_skip_literal(img, len, &pos);
+	if (!fw_ident_string(img, len, &pos, target, sizeof(target)))
+		return true;
+	if (!fw_ident_string(img, len, &pos, out->date, sizeof(out->date)))
+		return true;
+	fw_ident_string(img, len, &pos, out->time, sizeof(out->time));
+
+	return true;
+}
+
+/* ------------------------------------------------------------------------ */
 /* Efuse decoding                                                           */
 /* ------------------------------------------------------------------------ */
 

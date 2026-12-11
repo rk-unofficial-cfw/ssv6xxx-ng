@@ -114,6 +114,32 @@ size_t ssv6xxx_ng_fw_tail_len(size_t size);
  */
 u32 ssv6xxx_ng_fw_checksum(const u8 *data, size_t size);
 
+/*
+ * Human-readable identification the image carries: the version ("V7.6.0"), the
+ * build date ("Nov  6 2017") and the build time ("09:17:27"). They are the
+ * arguments of the firmware's own soc_printf literals ("OS version: %s\n" and
+ * "%s FW built at %s %s\n"), so they are found by scanning the image, never by
+ * fixed offset.
+ *
+ * Nothing else exposes them: ADR_TX_SEG carries the numeric version only, the
+ * firmware has no host command that returns its build string, and its rodata
+ * cannot be read back out of SRAM (there is no SRAM read path, in this driver
+ * or in the vendor's).
+ */
+struct ssv6xxx_ng_fw_ident {
+	char version[12];
+	char date[12];
+	char time[12];
+};
+
+/*
+ * Best effort: @out is always initialised to empty strings and false is
+ * returned when either literal is missing (stripped image) or carries no
+ * printable argument. Never fails the download.
+ */
+bool ssv6xxx_ng_fw_ident(const u8 *img, size_t len,
+			 struct ssv6xxx_ng_fw_ident *out);
+
 
 /* ------------------------------------------------------------------------ */
 /* SDIO interrupt mask encoding                                              */

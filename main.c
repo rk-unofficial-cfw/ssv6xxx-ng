@@ -535,15 +535,6 @@ static void ssv6xxx_ng_mac_teardown(struct ssv6xxx_ng_dev *d,
 
 	d->started = false;
 
-	/*
-	 * Stop the RX supervision here, not only in ->stop: a rx_poll already
-	 * running when this is called (the restart path reaches mac_teardown()
-	 * from ->start()) re-arms itself and would keep reading CARD_PKT_LEN /
-	 * INT_STATUS and ringing the doorbell while ->start re-runs init_mac()
-	 * and downloads the firmware. Idempotent with ->stop's call.
-	 */
-	ssv6xxx_ng_rx_poll_stop(d);
-
 	/* No A-MPDU work may run into the teardown below. */
 	ssv6xxx_ng_ampdu_disarm(d);
 	for (i = 0; i < SSV_RC_MAX_STA; i++) {
@@ -699,9 +690,6 @@ static int ssv6xxx_ng_start(struct ieee80211_hw *hw)
 		goto out;
 	}
 
-	/* The firmware runs: the bus can take 50 MHz from here on. */
-	ssv6xxx_ng_clock_up(d);
-
 	ret = ssv6xxx_ng_fw_check_version(d);
 	if (ret)
 		goto out;
@@ -771,8 +759,6 @@ static int ssv6xxx_ng_start(struct ieee80211_hw *hw)
 
 	ieee80211_wake_queues(hw);
 
-	ssv6xxx_ng_rx_poll_start(d);
-
 	/*
 	 * Drain whatever the firmware queued while ->start was running.
 	 *
@@ -787,7 +773,15 @@ static int ssv6xxx_ng_start(struct ieee80211_hw *hw)
 	 */
 	ssv6xxx_ng_rx_queue(d);
 
-	dev_dbg(d->dev, "ssv6xxx_ng: ifup: done\n");
+	/*
+	 * The one info-level line of ->start: the version that actually booted
+	 * (the gate above accepted it), the channel the radio is tuned to and
+	 * the bus clock it ended up on. Everything else ->start does is
+	 * per-frame or per-register detail and stays at debug level.
+	 */
+	dev_info(d->dev, "ssv6xxx_ng: ifup: done, firmware v%u, channel %d, "
+		 "bus %u Hz\n", d->fw_version, ch,
+		 ssv6xxx_ng_bus_clock(d));
 
 out:
 	mutex_unlock(&d->lock);
@@ -798,15 +792,16 @@ out:
 static void ssv6xxx_ng_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct ssv6xxx_ng_dev *d = hw->priv;
+	/* Where the radio was: the teardown does not report it back. */
+	int ch = d->hw_chan;
 
 	mutex_lock(&d->lock);
 
 	dev_dbg(d->dev, "ssv6xxx_ng: ifdown: stop\n");
 
-	/* rx_poll is cancelled by the teardown itself. */
 	ssv6xxx_ng_mac_teardown(d, false);
 
-	dev_dbg(d->dev, "ssv6xxx_ng: ifdown: done\n");
+	dev_info(d->dev, "ssv6xxx_ng: ifdown: done, channel %d\n", ch);
 
 	mutex_unlock(&d->lock);
 }

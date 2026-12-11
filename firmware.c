@@ -28,21 +28,29 @@
 #include "ssv6xxx_ng.h"
 #include "firmware.h"
 
+/*
+ * The image dump is gated by dynamic debug, like every other dump: it goes
+ * through print_hex_dump_debug() (dynamic_hex_dump()), not print_hex_dump(),
+ * because the latter writes to the ring buffer unconditionally and shows up in
+ * dmesg with dynamic debug off. @tag is a runtime pointer here, so the dynamic
+ * debug descriptor is the generic "hexdump" one; the printed prefix and the
+ * per-module `+p` filter are unaffected.
+ */
 static void ssv6xxx_ng_fw_dump(const char *tag, const u8 *data, size_t len)
 {
 	const size_t keep = 64;
 	u8 buf[128];
 
 	if (len <= 2 * keep) {
-		print_hex_dump(KERN_DEBUG, tag, DUMP_PREFIX_OFFSET, 16, 1,
-			       data, len, true);
+		print_hex_dump_debug(tag, DUMP_PREFIX_OFFSET, 16, 1, data, len,
+				     true);
 		return;
 	}
 
 	memcpy(buf, data, keep);
 	memcpy(buf + keep, data + len - keep, keep);
-	print_hex_dump(KERN_DEBUG, tag, DUMP_PREFIX_OFFSET, 16, 1, buf,
-		       sizeof(buf), true);
+	print_hex_dump_debug(tag, DUMP_PREFIX_OFFSET, 16, 1, buf, sizeof(buf),
+			     true);
 	pr_debug("ssv6xxx_ng: firmware: %zu bytes, first/last 64 shown\n",
 		 len);
 }
@@ -50,6 +58,7 @@ static void ssv6xxx_ng_fw_dump(const char *tag, const u8 *data, size_t len)
 int ssv6xxx_ng_fw_download(struct ssv6xxx_ng_dev *d)
 {
 	const struct firmware *fw = NULL;
+	struct ssv6xxx_ng_fw_ident ident;
 	u8 *bounce = d->fw_buf;
 	const char *name = ssv6xxx_ng_firmware_name();
 	u32 checksum, block_count, tail_len;
@@ -79,6 +88,16 @@ int ssv6xxx_ng_fw_download(struct ssv6xxx_ng_dev *d)
 	}
 
 	ssv6xxx_ng_fw_dump("ssv6xxx_ng: firmware: image: ", fw->data, size);
+
+	/*
+	 * How the image identifies itself ("V7.6.0", "Nov  6 2017 09:17:27").
+	 * Cosmetic: the gate that decides whether ->start proceeds is the
+	 * numeric ADR_TX_SEG compare in fw_check_version(), as in the vendor,
+	 * which never reads a build string at all.
+	 */
+	if (!ssv6xxx_ng_fw_ident(fw->data, size, &ident))
+		dev_dbg(d->dev, "ssv6xxx_ng: firmware: no identification "
+			"strings in '%s'\n", name);
 
 	checksum = ssv6xxx_ng_fw_checksum(fw->data, size);
 	block_count = ssv6xxx_ng_fw_block_count(size);
@@ -191,8 +210,28 @@ int ssv6xxx_ng_fw_download(struct ssv6xxx_ng_dev *d)
 			 * checksum complement and the version check fails.
 			 */
 			msleep(50);
-			dev_dbg(d->dev, "ssv6xxx_ng: firmware: self-check OK "
-				"(0x%04x)\n", checksum);
+
+			/*
+			 * The one info-level line of the download: what was
+			 * loaded, its self-check and the identification the
+			 * image carries. The per-attempt detail above and the
+			 * register traffic stay at debug level.
+			 */
+			if (ident.date[0])
+				dev_info(d->dev, "ssv6xxx_ng: firmware: '%s' "
+					 "%s built %s %s, %zu bytes, "
+					 "checksum 0x%04x\n", name,
+					 ident.version, ident.date, ident.time,
+					 size, checksum);
+			else if (ident.version[0])
+				dev_info(d->dev, "ssv6xxx_ng: firmware: '%s' "
+					 "%s, %zu bytes, checksum 0x%04x\n",
+					 name, ident.version, size, checksum);
+			else
+				dev_info(d->dev, "ssv6xxx_ng: firmware: '%s' "
+					 "%zu bytes, checksum 0x%04x\n", name,
+					 size, checksum);
+
 			ret = 0;
 			goto out;
 		}
@@ -242,6 +281,8 @@ int ssv6xxx_ng_fw_check_version(struct ssv6xxx_ng_dev *d)
 	ret = ssv6xxx_ng_read_reg(d, ADR_TX_SEG, &regval);
 	if (ret)
 		return ret;
+
+	d->fw_version = regval;
 
 	if (regval != SSV6XXX_NG_FW_VERSION) {
 		dev_err(d->dev, "ssv6xxx_ng: firmware: version %u does not "

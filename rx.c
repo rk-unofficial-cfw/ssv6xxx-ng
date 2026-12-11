@@ -29,7 +29,6 @@
 
 #include <linux/kernel.h>
 #include <linux/etherdevice.h>
-#include <linux/jiffies.h>
 #include <linux/unaligned.h>
 #include <linux/skbuff.h>
 #include <linux/workqueue.h>
@@ -42,11 +41,6 @@
 #define SSV6XXX_NG_RSSI_SMOOTHING_SHIFT		5
 #define SSV6XXX_NG_RSSI_DECIMAL_POINT_SHIFT	6
 #define SSV6XXX_NG_RSSI_MAX			88
-
-static void ssv6xxx_ng_rx_poll(struct work_struct *work);
-static void ssv6xxx_ng_rx_kick(struct ssv6xxx_ng_dev *d, u16 len);
-static void ssv6xxx_ng_rx_gap_start(struct ssv6xxx_ng_dev *d, u16 len);
-static void ssv6xxx_ng_rx_gap_resolve(struct ssv6xxx_ng_dev *d);
 
 /* ------------------------------------------------------------------------ */
 /* Signal strength                                                          */
@@ -623,10 +617,8 @@ static bool ssv6xxx_ng_rx_next_snapshot(struct ssv6xxx_ng_dev *d, u8 *status,
 {
 	int ret = ssv6xxx_ng_rx_peek_status(d, status, staged);
 
-	if (ret || !(*status & SSV6XXX_NG_INT_RX)) {
-		ssv6xxx_ng_rx_gap_start(d, *staged);
+	if (ret || !(*status & SSV6XXX_NG_INT_RX))
 		return false;
-	}
 
 	return true;
 }
@@ -678,15 +670,15 @@ void ssv6xxx_ng_rx_work(struct work_struct *work)
 	 */
 	ret = ssv6xxx_ng_rx_peek_status(d, &status, &staged);
 	if (ret || !(status & SSV6XXX_NG_INT_RX)) {
+		/*
+		 * Nothing announced as ready: a frame can still be staged
+		 * without the assert (the firmware's own doze, spec.md), and
+		 * the next DAT1 assert - or the next frame the firmware
+		 * stages - re-enters this work through the ISR.
+		 */
 		mutex_unlock(&d->rx_mutex);
-		/* Gap, not a kick: record it if something is staged (the
-		 * diagnostic measures how long the assert takes to land) and
-		 * wait for the DAT1 assert or the 25 ms supervision. */
-		ssv6xxx_ng_rx_gap_start(d, staged);
 		return;
 	}
-	/* The assert landed: close the gap bookkeeping, then drain. */
-	ssv6xxx_ng_rx_gap_resolve(d);
 
 	/*
 	 * One host claim for the whole batch (perf-plan.md item 4a): the
@@ -831,11 +823,8 @@ void ssv6xxx_ng_rx_work(struct work_struct *work)
 		 * updates both per frame, and a mid-staging read (status gone
 		 * stale, e.g. scan retune) wedges the card. The gate stays on
 		 * INT_STATUS from the same snapshot that provides the next
-		 * length. On the gap (INT_RX clear) record it if a frame is
-		 * staged (the diagnostic measures the assert latency, no extra
-		 * read: the length is already in hand) and stop -- the assert
-		 * that lands re-enters the drain via the ISR, or the 25 ms
-		 * supervision doorbells a dozed firmware. */
+		 * length. On the gap (INT_RX clear) stop -- the assert that
+		 * lands re-enters the drain via the ISR. */
 		if (!ssv6xxx_ng_rx_next_snapshot(d, &status, &staged))
 			break;
 	}
@@ -904,7 +893,6 @@ int ssv6xxx_ng_rx_alloc(struct ssv6xxx_ng_dev *d)
 	INIT_WORK(&d->rx_work, ssv6xxx_ng_rx_work);
 	INIT_WORK(&d->rx_deliver_work, ssv6xxx_ng_rx_deliver_work);
 	skb_queue_head_init(&d->rx_pending);
-	INIT_DELAYED_WORK(&d->rx_poll, ssv6xxx_ng_rx_poll);
 
 	return 0;
 }
@@ -915,238 +903,8 @@ void ssv6xxx_ng_rx_free(struct ssv6xxx_ng_dev *d)
 
 	cancel_work_sync(&d->rx_work);
 	cancel_work_sync(&d->rx_deliver_work);
-	cancel_delayed_work_sync(&d->rx_poll);
 
 	/* Frames read but never delivered (device going away). */
 	while ((skb = skb_dequeue(&d->rx_pending)))
 		dev_kfree_skb_any(skb);
-}
-
-/* ------------------------------------------------------------------------ */
-/* RX assert supervision                                                    */
-/* ------------------------------------------------------------------------ */
-
-/*
- * The firmware dozes and stops asserting DAT1 for staged frames — completion
- * HOST_EVENTs included — regardless of the host mask being correct: with RX
- * enabled, the status register keeps stale TX/RESOURCE_LOW bits (0x82 seen
- * on hardware) while a BA response sits staged and the BA times out 800 ms
- * later, collapsing TCP. Recovery is the doorbell (REG_INT_TRIGGER, the
- * same kick hci_start() uses): after the ring the firmware asserts DAT1
- * itself and keeps asserting. Whether the doze is the firmware's normal
- * between-frames behaviour or a race the host provokes is what the gap
- * buckets below measure — in this diagnostic build rx_work only records the
- * gap and never rings, so the only ringer is the 25 ms supervision work
- * below (limit must stay well below the 800 ms BA timeout: with 800 ms the
- * completions expired in 804 ms timeout storms, with 100 ms the TX window
- * still blocked 2868 times). rx_work still gates every read on INT_RX (a
- * mid-staging read wedges the card, see its docstring).
- */
-#define SSV6XXX_NG_RX_KICK_MS	10
-
-/*
- * Gap bookkeeping: a frame is staged but INT_RX is clear. Two possible
- * causes, and the diagnostic distinguishes them by measuring how long the
- * gap lasts before an assert lands:
- * - the firmware self-asserts a few us/ms later (late assert) — the gap
- *   resolves by itself via the DAT1 -> ISR -> rx_queue path and would not
- *   have needed any doorbell;
- * - the firmware dozes and will never assert — only the 25 ms supervision's
- *   doorbell (rate-limited by SSV6XXX_NG_RX_KICK_MS) wakes it.
- * rx_work records the gap (timestamp, only when CARD_PKT_LEN shows a staged
- * frame — an empty staged queue is the normal end of a burst) but never
- * kicks, so the measurement stays clean; the resolve point is the
- * first rx_work entry that finds INT_RX set. Measured on hardware (2025):
- * 83% of gaps self-resolve within 10 ms, 2% are real dozes — the
- * event-driven doorbell variant was removed (4000 almost-all-superfluous
- * rings per session) and the supervision-only design kept.
- */
-static void ssv6xxx_ng_rx_gap_start(struct ssv6xxx_ng_dev *d, u16 len)
-{
-	/* A gap with nothing staged is the normal end of a burst. */
-	if (!len)
-		return;
-
-	SSV6XXX_NG_STAT_INC(d, rx_poll_staged);
-	atomic64_cmpxchg(&d->rx_gap_start_ns, 0, ktime_get_ns());
-}
-
-static void ssv6xxx_ng_rx_gap_resolve(struct ssv6xxx_ng_dev *d)
-{
-	s64 gap = atomic64_xchg(&d->rx_gap_start_ns, 0);
-	s64 us;
-
-	if (!gap)
-		return;
-
-	us = div_s64(ktime_get_ns() - gap, NSEC_PER_USEC);
-	if (us < 2000)
-		SSV6XXX_NG_STAT_INC(d, rx_gap_fast);
-	else if (us <= 10 * USEC_PER_MSEC)
-		SSV6XXX_NG_STAT_INC(d, rx_gap_slow);
-	else
-		SSV6XXX_NG_STAT_INC(d, rx_gap_doze);
-}
-
-/*
- * NO firmware-hung recovery. A PMU-wakeup + firmware-restart path
- * (consecutive failed doorbells, then a TX liveness watchdog) was tried and
- * REMOVED (2025-06): on hardware it turned resolvable dozes into a crash
- * churn - the strike fuse (20 x 25 ms = 500 ms) sat inside the 811 ms BA
- * timeout, the recovery's interface_reset() was not vendor-parity and the
- * post-restart state wedged again within seconds (deauth cycle, WARN in
- * mac80211 reconfig). With the recovery disabled (rx_doze_strikes=0) the
- * card did not wedge at all: the doorbell supervision alone keeps it alive.
- * A future recovery must be designed differently (see todo.md) and only
- * ever fire on the deep wedge (SDIO alive, MAC dead: registers answer, DAT1
- * never asserts, no self-resolution on any timescale).
- */
-
-/*
- * The supervision's ringer: doorbell when a frame sits staged without
- * INT_RX, at most once per SSV6XXX_NG_RX_KICK_MS (10 ms, well below the
- * 800 ms BA timeout: with 800 ms the completions expired in 804 ms timeout
- * storms, with 100 ms the TX window still blocked 2868 times), and re-queue
- * the read so the assert that lands resumes the drain. Called from the
- * supervision work only (sleeping context); the staged length is the one
- * rx_poll() just read - no second CARD_PKT_LEN access.
- */
-static void ssv6xxx_ng_rx_kick(struct ssv6xxx_ng_dev *d, u16 len)
-{
-	/* The caller (rx_poll) just read CARD_PKT_LEN: no re-read. */
-	if (!len)
-		return;
-
-	if (time_after(jiffies, d->rx_kick_jiffies +
-			       msecs_to_jiffies(SSV6XXX_NG_RX_KICK_MS))) {
-		d->rx_kick_jiffies = jiffies;
-		SSV6XXX_NG_STAT_INC(d, rx_poll_kicked);
-		ssv6xxx_ng_irq_trigger(d);
-		dev_dbg_ratelimited(d->dev, "ssv6xxx_ng: rx: staged %u bytes "
-			"without INT_RX, doorbell\n", len);
-		/* The awake firmware asserts DAT1: the ISR re-queues the read. */
-		ssv6xxx_ng_rx_queue(d);
-
-	}
-}
-
-/*
- * A frame is staged and INT_RX is clear: is the card's interrupt mask still the
- * byte we wrote?
- *
- * Nothing in this driver disables INT_RX after hci_start() (the drain's tail
- * only flips RESOURCE_LOW/TX, hci_stop() is teardown), but the mask write is
- * cached - an idempotent write is skipped - and the register is never read
- * back. The firmware is known to reset Fn1 registers behind the host, which is
- * why hci_start() and interface_reset() invalidate that cache after a download
- * and after a PMU pulse; if a doze does the same, the cache would keep every
- * later write short-circuited and INT_RX would never assert again until a
- * RESOURCE_LOW flip happened to rewrite the register. The vendor cannot lose
- * it: it writes REG_INT_MASK unconditionally on every event and ORs the pending
- * status into its mask on every interrupt.
- *
- * Compared against d->int_mask_written (the byte actually written last), not
- * against ~d->int_mask: the tail computes a new mask under int_lock and writes
- * it after releasing the lock, so comparing against int_mask would report a
- * false loss in that window, while the last written byte has no such gap.
- *
- * Both outcomes are useful: mask_lost > 0 means the cache hid a reset (and this
- * check repairs it on the spot), mask_lost == 0 across a run means the register
- * was fine and the firmware really is not asserting - the doze the doorbell
- * below covers.
- */
-static void ssv6xxx_ng_rx_check_mask(struct ssv6xxx_ng_dev *d)
-{
-	u8 reg = 0, written;
-
-	if (!d->int_mask_written_valid)
-		return;
-
-	written = d->int_mask_written;
-	if (ssv6xxx_ng_irq_getmask(d, &reg))
-		return;
-	if (reg == written)
-		return;
-
-	SSV6XXX_NG_STAT_INC(d, mask_lost);
-	dev_err_ratelimited(d->dev, "ssv6xxx_ng: sdio: INT_MASK reads back "
-		"0x%02x, wrote 0x%02x (INT_RX %s in the register): "
-		"re-programming it\n", reg, written,
-		(reg & SSV6XXX_NG_INT_RX) ? "masked" : "enabled");
-	ssv6xxx_ng_hci_irq_resync(d);
-}
-
-static void ssv6xxx_ng_rx_poll(struct work_struct *work)
-{
-	struct ssv6xxx_ng_dev *d = container_of(work, struct ssv6xxx_ng_dev,
-						rx_poll.work);
-	unsigned int period_ms = SSV6XXX_NG_AMPDU_TIMER_PERIOD_MS;
-
-	if (d->started) {
-		u16 len = 0;
-
-		ssv6xxx_ng_card_pkt_len(d, &len);
-		if (len) {
-			u8 status = 0;
-
-			d->rx_poll_idle_rounds = 0;
-			ssv6xxx_ng_irq_getstatus(d, &status);
-			if (!(status & SSV6XXX_NG_INT_RX)) {
-				ssv6xxx_ng_rx_check_mask(d);
-				ssv6xxx_ng_rx_kick(d, len);
-			} else {
-				ssv6xxx_ng_rx_queue(d);
-			}
-		} else if (d->rx_poll_idle_rounds < 255) {
-			/*
-			 * Idle backoff: nothing staged for 4 rounds (100 ms),
-			 * then double the period up to 200 ms - still well below
-			 * the 800 ms BA timeout the doorbell protects. The first
-			 * staged frame resets it.
-			 */
-			d->rx_poll_idle_rounds++;
-			if (d->rx_poll_idle_rounds >= 4) {
-				unsigned int shift = d->rx_poll_idle_rounds - 4;
-
-				if (shift > 3)
-					shift = 3;
-				period_ms = SSV6XXX_NG_AMPDU_TIMER_PERIOD_MS
-						<< shift;
-			}
-		}
-
-		/*
-		 * No TX liveness watchdog. One existed (frames queued with no
-		 * SDIO handoff for 2 s -> firmware restart) and was removed
-		 * with the doze-death recovery (2025-06): on hardware it fired
-		 * on the firmware's own long dozes and the restart churn made
-		 * things worse, not better - with the recovery disabled the
-		 * card did not wedge at all. See todo.md for the future
-		 * approach.
-		 */
-	}
-
-	/*
-	 * Requeue only while started: after mac_teardown() in a restart the
-	 * chain dies here, and the next ->start() re-arms it via
-	 * rx_poll_start(). Before this, the poll kept spending two CMD52s
-	 * every 25 ms on an interface being torn down.
-	 */
-	if (d->started)
-		queue_delayed_work(d->rx_wq, &d->rx_poll,
-				   msecs_to_jiffies(period_ms));
-}
-
-void ssv6xxx_ng_rx_poll_start(struct ssv6xxx_ng_dev *d)
-{
-	d->rx_kick_jiffies = jiffies;
-	d->rx_poll_idle_rounds = 0;
-	atomic64_set(&d->rx_gap_start_ns, 0);
-	queue_delayed_work(d->rx_wq, &d->rx_poll,
-			   msecs_to_jiffies(SSV6XXX_NG_AMPDU_TIMER_PERIOD_MS));
-}
-
-void ssv6xxx_ng_rx_poll_stop(struct ssv6xxx_ng_dev *d)
-{
-	cancel_delayed_work_sync(&d->rx_poll);
 }
