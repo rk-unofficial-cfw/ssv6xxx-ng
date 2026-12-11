@@ -2,11 +2,10 @@
 /*
  * ssv6xxx-ng - SSV6051Q step 2 revision data
  *
- * Same RF patch table and PHY info table as the Q family in the vendor
- * driver; this file exists so the revision can diverge without touching the
- * shared init code.
+ * Same RF patch table and PHY info table as the Q family; this file exists so
+ * the revision can diverge without touching the shared init code.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include "ops.h"

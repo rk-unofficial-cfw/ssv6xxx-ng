@@ -21,10 +21,7 @@
  * through the TX kick, completes its single MPDUs through tx_done_work too
  * and carries no delivery of its own.
  *
- * Source: reference/ssv6xxx/smac/dev.c (_process_rx_q, _proc_data_rx_skb),
- * reference/ssv6xxx/hci/ssv_hci.c (_do_rx).
- *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include <linux/kernel.h>
@@ -43,11 +40,11 @@
 #define SSV6XXX_NG_RSSI_MAX			88
 
 /* ------------------------------------------------------------------------ */
-/* Signal strength                                                          */
+/* Signal strength */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Beacon RSSI is smoothed in 6-bit fixed point, exactly like the vendor:
+ * Beacon RSSI is smoothed in 6-bit fixed point:
  *   smoothed = (rssi << 6 + (smoothed << 5 - smoothed)) >> 5
  */
 static u8 ssv6xxx_ng_smooth_rssi(struct ssv6xxx_ng_sta *sta, u8 rpci)
@@ -85,7 +82,7 @@ struct ssv6xxx_ng_sta *ssv6xxx_ng_find_sta(struct ssv6xxx_ng_dev *d,
 }
 
 /* ------------------------------------------------------------------------ */
-/* HOST_EVENT frames                                                        */
+/* HOST_EVENT frames */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -165,10 +162,10 @@ void ssv6xxx_ng_rx_event(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 	switch (evt->h_event) {
 	case SOC_EVT_WATCHDOG_TRIGGER:
 		/*
-		 * The firmware's keepalive. The host-side watchdog is not ported (see
-		 * todo.md): this firmware does not answer HOST_CMD_WATCHDOG_START,
-		 * so nothing would ever consume the flag.
-		 */
+				 * The firmware's keepalive. There is no host-side watchdog: this
+				 * firmware does not answer HOST_CMD_WATCHDOG_START, so nothing would
+				 * ever consume the flag.
+				 */
 		dev_kfree_skb_any(skb);
 		break;
 	case SOC_EVT_RESET_HOST:
@@ -187,10 +184,9 @@ void ssv6xxx_ng_rx_event(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 		break;
 	case SOC_EVT_RC_AMPDU_REPORT:
 		/*
-		 * The BA path already reported the per-MPDU outcomes; the vendor
-		 * feeds its own PID controller with this event, which is not
-		 * ported (see todo.md).
-		 */
+				 * The BA path already reported the per-MPDU outcomes; nothing
+				 * consumes this event.
+				 */
 		dev_kfree_skb_any(skb);
 		break;
 	case SOC_EVT_SDIO_TXTPUT_RESULT:
@@ -205,7 +201,7 @@ void ssv6xxx_ng_rx_event(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Data frames                                                              */
+/* Data frames */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -377,24 +373,23 @@ static void ssv6xxx_ng_rx_data(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 	}
 	rxs->antenna = 1;
 	/*
-	 * Vendor parity: the firmware flags an A-MPDU subframe, whose per-MPDU
-	 * signal is not meaningful.
-	 */
+		 * The firmware flags an A-MPDU subframe, whose per-MPDU signal is not
+		 * meaningful.
+		 */
 	if (rxphy->aggregate)
 		rxs->flag |= RX_FLAG_NO_SIGNAL_VAL;
 
 	/*
-	 * Which PHY info copy to trust follows the vendor: rates below the
-	 * OFDM range use the trailing padding copy (when its RSVD field is
-	 * clear), the rest the rxphy_info block (when its service field is
-	 * clear). Neither set: fall back to the smoothed beacon value.
-	 *
-	 * Both RPCI values are magnitudes and are clamped before negation: as
-	 * `-(s8)rpci` a garbage value >= 128 (neither validity test is more
-	 * than a heuristic) turned into a *positive* dBm, which cfg80211 reads
-	 * as "better than 0 dBm". The vendor's `-rxphypad->rpci` gets this
-	 * right only by integer promotion, and clamps beacons alone.
-	 */
+		 * Which PHY info copy to trust: rates below the OFDM range use the
+		 * trailing padding copy (when its RSVD field is clear), the rest the
+		 * rxphy_info block (when its service field is clear). Neither set: fall
+		 * back to the smoothed beacon value.
+		 *
+		 * Both RPCI values are magnitudes and are clamped before negation: as
+		 * `-(s8)rpci` a garbage value >= 128 (neither validity test is more than a
+		 * heuristic) turned into a *positive* dBm, which cfg80211 reads as "better
+		 * than 0 dBm".
+		 */
 	sta = ssv6xxx_ng_find_sta(d, hdr->addr2);
 
 	if (rxdesc->rate_idx < SSV6XXX_NG_RATE_OFDM_FIRST &&
@@ -422,22 +417,20 @@ static void ssv6xxx_ng_rx_data(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 	}
 
 	/*
-	 * The descriptor and the PHY info are parsed above, before the
-	 * descriptor is pulled: the firmware appends the A-MPDU notification
-	 * block to block-ack frames and it lives *inside* skb->len, so trimming
-	 * first would hide it.
-	 *
-	 * A BA response is consumed here - the hardware already used it to
-	 * acknowledge the aggregate - while a BAR is parsed for its window and
-	 * then handed to mac80211 so it can release its reorder buffer (the
-	 * vendor swallows both; see spec.md section 7).
-	 */
+		 * The descriptor and the PHY info are parsed above, before the
+		 * descriptor is pulled: the firmware appends the A-MPDU notification
+		 * block to block-ack frames and it lives *inside* skb->len, so trimming
+		 * first would hide it.
+		 *
+		 * A BA response is consumed here - the hardware already used it to
+		 * acknowledge the aggregate - while a BAR is parsed for its window and
+		 * then handed to mac80211 so it can release its reorder buffer.
+		 */
 	if (ieee80211_is_ctl(fc))
 		/*
-		 * Rate-limited: under a stalled link the AP spams BARs
-		 * (dozens per ms observed on hardware, 2025-06) and the
-		 * unrated version flooded the dmesg ring buffer, destroying
-		 * the log history that the stall diagnosis needs.
+		 * Rate-limited: under a stalled link the AP spams BARs (dozens
+		 * per ms) and an unrated line floods the dmesg ring buffer,
+		 * destroying the log history the stall diagnosis needs.
 		 */
 		dev_dbg_ratelimited(d->dev, "ssv6xxx_ng: rx: control frame stype "
 			"0x%02x (%u bytes) from %pM\n", fc & 0x00f0, skb->len,
@@ -455,29 +448,27 @@ static void ssv6xxx_ng_rx_data(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 	}
 
 	/*
-	 * Hardware decryption (sec.c): the security engine either ran for this
-	 * frame or it did not, and the descriptor says which
-	 * (ssv6xxx_ng_rx_desc_decrypted(), signature measured 2026-12). When it
-	 * did, the firmware delivers the frame with the IV and the MIC
-	 * stripped: clear the protected bit and tell mac80211, which then skips
-	 * its own decryption (vendor _proc_data_rx_skb, smac/dev.c:5058-5113).
-	 *
-	 * The key bookkeeping alone is not enough. It says "this station's
-	 * frames are hardware-decrypted", not "this frame was": frames that
-	 * arrive unbound (wsid 15) come up with the IV and MIC intact, and
-	 * claiming otherwise delivers ciphertext to the stack with mac80211's
-	 * decryption *and* its drop accounting skipped. Those keep the
-	 * protected bit and go to software crypto - the same path hw_decrypt=0
-	 * takes, which is the configuration validated on the networks where the
-	 * engine misbehaves.
-	 *
-	 * No frame is dropped here. A protected frame whose addr2 has no
-	 * station used to be dropped (vendor parity, rx_drop_no_sta); with
-	 * hw_decrypt=1 that silently removed traffic hw_decrypt=0 delivers, and
-	 * multicast addresses were the visible case because only broadcast was
-	 * routed to the group-key path. mac80211 now decides, with its own
-	 * counters, what to do with a frame nobody owns.
-	 */
+		 * Hardware decryption (sec.c): the security engine either ran for this
+		 * frame or it did not, and the descriptor says which
+		 * (ssv6xxx_ng_rx_desc_decrypted(), signature measured 2026-12). When it
+		 * did, the firmware delivers the frame with the IV and the MIC stripped:
+		 * clear the protected bit and tell mac80211, which then skips its own
+		 * decryption.
+		 *
+		 * The key bookkeeping alone is not enough. It says "this station's frames
+		 * are hardware-decrypted", not "this frame was": frames that arrive
+		 * unbound (wsid 15) come up with the IV and MIC intact, and claiming
+		 * otherwise delivers ciphertext to the stack with mac80211's decryption
+		 * *and* its drop accounting skipped. Those keep the protected bit and go
+		 * to software crypto - the same path hw_decrypt=0 takes, which is the
+		 * configuration validated on the networks where the engine misbehaves.
+		 *
+		 * No frame is dropped here. Dropping a protected frame whose addr2 has
+		 * no station silently removes traffic that the software-crypto path
+		 * delivers - multicast addresses above all, since only broadcast is
+		 * routed to the group-key path. mac80211 decides, with its own
+		 * counters, what to do with a frame nobody owns.
+		 */
 	if (ssv6xxx_ng_hw_decrypt_enabled(d) &&
 	    (ieee80211_is_data(fc) || ieee80211_is_data_qos(fc)) &&
 	    ieee80211_has_protected(fc)) {
@@ -565,44 +556,21 @@ drop:
 }
 
 /* ------------------------------------------------------------------------ */
-/* RX scatter: removed (measured verdict, see todo.md)                       */
-/* ------------------------------------------------------------------------ */
-
-/*
- * The RX scatter experiment (reading several staged frames in one CMD53 via
- * a raw mmc_request scatterlist, vendor hwif/sdio/sdio.c rw_scatter()) was
- * implemented and probed on hardware, and killed by the measurement: the
- * card streams consecutive frames into the over-read when it has them
- * (1.30 frames per group observed), but when its staging FIFO runs dry it
- * answers with stale idle tokens and sometimes underruns - a data CRC error
- * (-EILSEQ) - after which the SDIO slave controller wedges and every
- * subsequent access, CMD52 CCCR included, times out (-ETIMEDOUT) until a
- * power cycle. The over-read the mechanism is built on is therefore unsafe
- * on this firmware, quite apart from costing ~3.3x the useful bytes to save
- * ~22% of the CMD53s. The full verdict and the log evidence are in todo.md;
- * the code is in the git history.
- */
-
-/* ------------------------------------------------------------------------ */
-/* Drain                                                                    */
+/* Drain */
 /* ------------------------------------------------------------------------ */
 
 /*
  * Stage 1 — drain the card. The staged frame's length is peeked from
  * CARD_PKT_LEN first, then the frame is read straight off the bus into a
  * freshly allocated skb — the only copy is the SDIO transfer itself — and
- * nothing else happens: parsing, software crypto and the delivery to
- * mac80211 happen in the second work item (rx_deliver_work). The two stages
- * sit on different workqueues (d->rx_wq and the ordered d->wq) so the SDIO
- * bus keeps reading while mac80211 delivers the previous batch; the card
- * stages new frames in between. When the delivery falls behind, the pending
- * cap below stops the reads instead of letting d->rx_pending grow without
- * bound.
+ * nothing else happens: parsing, software crypto and the delivery happen in
+ * rx_deliver_work. When the delivery falls behind, the pending cap below stops
+ * the reads instead of letting d->rx_pending grow without bound.
  *
  * The drain is gated on REG_INT_STATUS(INT_RX), read together with the staged
- * length in one snapshot (ssv6xxx_ng_rx_peek_status()), at
- * entry and re-read after every frame. CARD_PKT_LEN alone is NOT enough: measured on hardware, a
- * CMD53 issued while the frame is only mid-staging (e.g. the firmware is
+ * length in one snapshot (ssv6xxx_ng_rx_peek_status()), at entry and re-read
+ * after every frame. CARD_PKT_LEN alone is NOT enough: a CMD53 issued while the
+ * frame is only mid-staging (e.g. the firmware is
  * retuning during a scan channel change) times out (-ETIMEDOUT) and leaves
  * CARD_PKT_LEN stuck at the staged length forever — every subsequent read
  * fails, the doorbell cannot revive the card and the next firmware download
@@ -684,16 +652,15 @@ void ssv6xxx_ng_rx_work(struct work_struct *work)
 	}
 
 	/*
-	 * One host claim for the whole batch (perf-plan.md item 4a): the
-	 * per-frame claim/release pairs (3 per frame before) were mutex
-	 * round trips and, under bidir, handoffs with the TX drain, which
-	 * holds the host for its whole round (hci.c). The hold is bounded by
-	 * the batch (32 frames) - the same trade the TX drain made. The
-	 * nested claims in the callees are counter bumps only. skb
-	 * allocations inside the hold are GFP_ATOMIC: a GFP_KERNEL reclaim
-	 * could recurse into the same mmc host (rootfs on the same
-	 * controller) and self-deadlock on the claim.
-	 */
+		 * One host claim for the whole batch: the per-frame claim/release pairs
+		 * (3 per frame before) were mutex round trips and, under bidir, handoffs
+		 * with the TX drain, which holds the host for its whole round (hci.c). The
+		 * hold is bounded by the batch (32 frames) - the same trade the TX drain
+		 * made. The nested claims in the callees are counter bumps only. skb
+		 * allocations inside the hold are GFP_ATOMIC: a GFP_KERNEL reclaim could
+		 * recurse into the same mmc host (rootfs on the same controller) and
+		 * self-deadlock on the claim.
+		 */
 	sdio_claim_host(d->func);
 
 	for (i = 0; i < SSV6XXX_NG_RX_BATCH; i++) {

@@ -2,7 +2,7 @@
 /*
  * ssv6xxx-ng - SDIO transport constants shared by the bus and firmware code
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #ifndef _SSV6XXX_NG_SDIO_H_

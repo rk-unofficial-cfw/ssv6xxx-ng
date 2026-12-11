@@ -7,7 +7,7 @@
  * accesses and bytes, frames, BA outcomes and the time each driver work item has
  * been busy. Used to measure before and after a data path change.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include <linux/debugfs.h>

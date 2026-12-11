@@ -1,4 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
+/*
+ * ssv6xxx-ng - debugfs counters and the per-device stat helpers
+ *
+ * Copyright (c) 2026 ilmich
+ */
+
 #ifndef SSV6XXX_NG_DEBUGFS_H
 #define SSV6XXX_NG_DEBUGFS_H
 

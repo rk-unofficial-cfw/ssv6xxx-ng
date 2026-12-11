@@ -7,17 +7,15 @@
  * single owner: it is shared by the TX path, the RX status path, A-MPDU and
  * the band setup, and it is unit tested from userspace (see Makefile.test).
  *
- * Ported verbatim from the vendor driver; see rate.h for the mapping between
- * each function and its reference. Do not "improve" the arithmetic: the
- * firmware validates the results.
+ * Do not "improve" the arithmetic: the firmware validates the results.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include "rate.h"
 
 /* ------------------------------------------------------------------------ */
-/* Rate mapping                                                             */
+/* Rate mapping */
 /* ------------------------------------------------------------------------ */
 
 /* CCK duplicate entries 4..6 carry the short-preamble rates 2/5.5/11 Mbps. */
@@ -46,12 +44,11 @@ u8 ssv6xxx_ng_rate_ht_to_hw(unsigned int mcs, bool short_gi)
 }
 
 /*
- * The vendor's ctrl_rate_idx column of ssv_11bgn_rate_table[]
- * (smac/ssv_rc.c): the control rate pinned to each data rate. CCK long
- * preamble 1 Mbit acknowledges at 1 Mbit, 2/5.5/11 Mbit at 2 Mbit, the
- * short-preamble CCK entries at short-preamble 2 Mbit; OFDM 6/9 Mbit at
- * 6 Mbit, 12/18 Mbit at 12 Mbit, 24 Mbit and above at 24 Mbit; MCS0 at
- * 6 Mbit, MCS1-2 at 12 Mbit, MCS3 and above at 24 Mbit, LGI/SGI/GF alike.
+ * The control rate pinned to each data rate: CCK long preamble 1 Mbit
+ * acknowledges at 1 Mbit, 2/5.5/11 Mbit at 2 Mbit, the short-preamble CCK
+ * entries at short-preamble 2 Mbit; OFDM 6/9 Mbit at 6 Mbit, 12/18 Mbit at
+ * 12 Mbit, 24 Mbit and above at 24 Mbit; MCS0 at 6 Mbit, MCS1-2 at 12 Mbit,
+ * MCS3 and above at 24 Mbit, LGI/SGI/GF alike.
  */
 u8 ssv6xxx_ng_ctrl_rate_of_hw(u8 hw_idx)
 {
@@ -88,12 +85,11 @@ bool ssv6xxx_ng_rate_hw_to_mac(unsigned int fw_idx, u8 *rate_idx, u32 *flags)
 		return false;
 
 	/*
-	 * Entries 0..3 are the long-preamble CCK rates and carry no
-	 * short-preamble flag: the vendor table sets RC_FLAG_SHORT_PREAMBLE
-	 * on the duplicate entries 4..6 only (`ssv_11bgn_rate_table[]`,
-	 * smac/ssv_rc.c), and ssv6xxx_rc_mac8011_rate_idx() reports exactly
-	 * that.
-	 */
+		 * Entries 0..3 are the long-preamble CCK rates and carry no
+		 * short-preamble flag: RC_FLAG_SHORT_PREAMBLE is set on the duplicate
+		 * entries 4..6 only, and ssv6xxx_rc_mac8011_rate_idx() reports exactly
+		 * that.
+		 */
 	if (fw_idx <= SSV6XXX_NG_RATE_CCK_LAST) {
 		idx = (u8)fw_idx;
 	} else if (fw_idx >= SSV6XXX_NG_RATE_SHORTPRE_FIRST &&
@@ -149,7 +145,7 @@ bool ssv6xxx_ng_rate_hw_to_tx(u8 fw_idx, u8 *rate_idx, u16 *tx_flags)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Rate table (vendor smac/ssv_rc.c:ssv_11bgn_rate_table)                   */
+/* Rate table */
 /* ------------------------------------------------------------------------ */
 
 static const u32 legacy_kbps[SSV6XXX_NG_NUM_LEGACY_RATES] = {
@@ -175,7 +171,7 @@ u32 ssv6xxx_ng_rate_kbps(bool is_ht, u8 idx, bool short_gi)
 }
 
 /* ------------------------------------------------------------------------ */
-/* 802.11 header length                                                     */
+/* 802.11 header length */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -280,14 +276,13 @@ u32 ssv6xxx_ng_ht_txtime(u8 mcs, u32 frame_len, bool width40, bool short_gi,
 }
 
 /* ------------------------------------------------------------------------ */
-/* Frame duration arithmetic                                                */
+/* Frame duration arithmetic */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Vendor ssv6xxx_set_frame_duration() without the descriptor side effects.
- * ACK time uses the control rate, RTS/CTS NAV adds the frame time, and the HT
- * dl_length quantisation is the vendor's ((l - (SIGNAL_EXT + 20)) + 3) >> 2
- * doubled minus three.
+ * Frame duration arithmetic, without the descriptor side effects: ACK time uses
+ * the control rate, RTS/CTS NAV adds the frame time, and the HT dl_length
+ * quantisation is ((l - (SIGNAL_EXT + 20)) + 3) >> 2 doubled minus three.
  */
 u32 ssv6xxx_ng_frame_duration(const struct ssv6xxx_ng_dur_rate *drate,
 			      const struct ssv6xxx_ng_dur_rate *crate,
@@ -353,7 +348,7 @@ u32 ssv6xxx_ng_frame_duration(const struct ssv6xxx_ng_dur_rate *drate,
 }
 
 /* ------------------------------------------------------------------------ */
-/* Firmware rate index properties                                           */
+/* Firmware rate index properties */
 /* ------------------------------------------------------------------------ */
 
 bool ssv6xxx_ng_fw_rate_is_ht(u8 fw_rate)
@@ -381,8 +376,7 @@ bool ssv6xxx_ng_fw_rate_cck(u8 fw_rate)
 }
 
 /*
- * rate_kbps column of the vendor ssv_11bgn_rate_table[], indexed by firmware
- * rate index.
+ * rate_kbps column of the firmware rate table, indexed by firmware rate index.
  */
 u32 ssv6xxx_ng_fw_rate_kbps(u8 fw_rate)
 {

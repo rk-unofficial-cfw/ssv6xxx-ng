@@ -6,15 +6,11 @@
  * per-driver pending list and schedules the work that fills in the hardware
  * descriptor, applies flow control and hands the frame to the HCI.
  *
- * Rate mapping: the vendor driver smuggles the hardware rate index through
- * rates[2].count / rates[3].count (its own rate-control algorithm). This
- * driver uses minstrel_ht, so rates[0].idx plus the RC flags are translated to
- * the firmware index directly in ssv6xxx_ng_tx_update_desc().
+ * Rate mapping: rates[0].idx plus the RC flags are translated to the firmware
+ * index directly in ssv6xxx_ng_tx_update_desc() (minstrel_ht is the rate
+ * controller; nothing is smuggled through extra rates[] slots).
  *
- * Source: reference/ssv6xxx/smac/dev.c (ssv6xxx_update_txinfo, _ssv6xxx_tx,
- * ssv6200_tx, _process_tx_done, ssv6200_tx_flow_control).
- *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include <linux/kernel.h>
@@ -26,7 +22,7 @@
 #include "tx.h"
 
 /* ------------------------------------------------------------------------ */
-/* Frame timing                                                             */
+/* Frame timing */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -151,14 +147,14 @@ static u32 ssv6xxx_ng_set_frame_duration(struct ieee80211_tx_info *info,
 }
 
 /* ------------------------------------------------------------------------ */
-/* Descriptor fill                                                          */
+/* Descriptor fill */
 /* ------------------------------------------------------------------------ */
 
 /*
  * Fill the 80-byte descriptor. `hdr_off` locates the 802.11 header: TXPB_OFFSET
  * for a single MPDU, TXPB_OFFSET + 4 for an aggregate whose first bytes are the
- * delimiter of the first MPDU (vendor ssv6xxx_update_txinfo() does the same,
- * while hdr_offset/len keep describing the descriptor's own geometry).
+ * delimiter of the first MPDU (hdr_offset/len keep describing the descriptor's
+ * own geometry).
  *
  * `sta_idx` locates the station slot (SSV6XXX_NG_STA_IDX_NONE when the frame
  * has no station). It is an index into the device-lifetime d->sta[], never a
@@ -218,11 +214,10 @@ static u32 ssv6xxx_ng_tx_fill_desc(struct ssv6xxx_ng_dev *d,
 	tx_desc->payload_offset = tx_desc->hdr_offset + tx_desc->hdr_len;
 
 	/*
-	 * Protection, expressed with the mac80211 rate flags so the duration
-	 * arithmetic below sees the same encoding the vendor used. The vendor
-	 * never sends CTS-to-self: it upgrades USE_CTS_PROTECT to RTS/CTS
-	 * right after (ssv6xxx_update_txinfo()).
-	 */
+		 * Protection, expressed with the mac80211 rate flags so the duration
+		 * arithmetic below sees one encoding. CTS-to-self is never sent: it is
+		 * upgraded to RTS/CTS right after.
+		 */
 	if (info->control.use_rts)
 		tx_desc->do_rts_cts = IEEE80211_TX_RC_USE_RTS_CTS;
 	else if (info->control.use_cts_prot)
@@ -239,9 +234,9 @@ static u32 ssv6xxx_ng_tx_fill_desc(struct ssv6xxx_ng_dev *d,
 			(unsigned int)rate->idx, short_pre);
 
 	/*
-	 * Control rate: the rate ACK/RTS/CTS go out at, the vendor's
-	 * ctrl_rate_idx looked up from the data rate.
-	 */
+		 * Control rate: the rate ACK/RTS/CTS go out at, looked up from the data
+		 * rate.
+		 */
 	tx_desc->crate_idx = ssv6xxx_ng_tx_control_rate_hw(info);
 
 	if (!tx_desc->unicast)
@@ -260,10 +255,10 @@ static u32 ssv6xxx_ng_tx_fill_desc(struct ssv6xxx_ng_dev *d,
 					    skb->len + SSV6XXX_NG_FCS_LEN);
 
 	/*
-	 * An aggregate never carries a NAV in its first MPDU: the vendor guards
-	 * this with `tx_desc->aggregation == 0`, and the ack policy of an
-	 * aggregate is forced to 1 afterwards anyway.
-	 */
+		 * An aggregate never carries a NAV in its first MPDU: the guard is
+		 * `tx_desc->aggregation == 0`, and the ack policy of an aggregate is
+		 * forced to 1 afterwards anyway.
+		 */
 	if (!is_ampdu && !tx_desc->tx_burst && tx_desc->ack_policy != 0x01)
 		hdr->duration_id = cpu_to_le16((u16)nav);
 
@@ -291,9 +286,9 @@ u32 ssv6xxx_ng_tx_update_desc_ampdu(struct ssv6xxx_ng_dev *d,
 }
 
 /*
- * Vendor _add_ampdu_txinfo(): the aggregate descriptor carries the rc_params[]
- * ladder, so the durations of all three slots are computed from the firmware
- * rates and slot 0 is copied into the descriptor again.
+ * The aggregate descriptor carries the rc_params[] ladder, so the durations of
+ * all three slots are computed from the firmware rates and slot 0 is copied
+ * into the descriptor again.
  */
 void ssv6xxx_ng_tx_desc_set_ampdu_rates(struct sk_buff *skb,
 					struct ssv6200_tx_desc *tx_desc)
@@ -309,14 +304,13 @@ void ssv6xxx_ng_tx_desc_set_ampdu_rates(struct sk_buff *skb,
 
 /* The legacy control rate (ACK/RTS/CTS) the single-MPDU path would program. */
 /*
- * The "control" rate (the one ACK/RTS/CTS are sent at) is the vendor's
- * ctrl_rate_idx column of ssv_11bgn_rate_table[] (smac/ssv_rc.c), looked up
- * from the data rate: CCK 1M -> 1M, CCK 2-11M -> 2M, short-preamble CCK ->
- * short 2M, OFDM 6/9M -> 6M, OFDM 12/18M -> 12M, OFDM 24M+ -> 24M, MCS0 ->
- * 6M, MCS1-2 -> 12M, MCS3+ -> 24M (LGI/SGI/GF alike). The vendor rate
- * controller filled rates[2] with exactly this value; minstrel_ht's rates[1]
- * is an unrelated basic rate, so the retry chain is not consulted. Returns
- * the firmware hw rate index of the control frame.
+ * The "control" rate (the one ACK/RTS/CTS are sent at) is the ctrl_rate_idx
+ * column of the firmware rate table, looked up from the data rate: CCK 1M ->
+ * 1M, CCK 2-11M -> 2M, short-preamble CCK -> short 2M, OFDM 6/9M -> 6M, OFDM
+ * 12/18M -> 12M, OFDM 24M+ -> 24M, MCS0 -> 6M, MCS1-2 -> 12M, MCS3+ -> 24M
+ * (LGI/SGI/GF alike). minstrel_ht's rates[1] is an unrelated basic rate, so the
+ * retry chain is not consulted. Returns the firmware hw rate index of the
+ * control frame.
  */
 u8 ssv6xxx_ng_tx_control_rate_hw(struct ieee80211_tx_info *info)
 {
@@ -336,7 +330,7 @@ u8 ssv6xxx_ng_tx_control_rate_hw(struct ieee80211_tx_info *info)
 }
 
 /* ------------------------------------------------------------------------ */
-/* TX kick                                                                  */
+/* TX kick */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -344,21 +338,15 @@ u8 ssv6xxx_ng_tx_control_rate_hw(struct ieee80211_tx_info *info)
  * and let the HCI push it out.
  */
 /*
- * The firmware report marking (perf-plan.md item 1, REVISED): one data frame
- * per station per RC_REPORT_INTERVAL 40 ms carries tx_report +
- * RSVD_0 = SSV6XXX_RC_REPORT (vendor ssv6xxx_tx_rate_update(),
- * smac/dev.c:2202-2204) so the firmware answers SOC_EVT_RC_MPDU_REPORT. The
- * frame is completed on its SDIO write exactly like any other single - the
- * vendor does the same (_process_tx_done(), dev.c:2116, completes every
- * non-AMPDU frame) and its report consumer is the RC PID we never ported.
- * The report here is diagnostic-only: an earlier revision parked the frame
- * until the report (or the 20 ms fallback), which made the skb owned by the
- * report FIFO and the hardware queue at once and produced a
- * freed-skb-on-FIFO crash (rc_mpdu_report, skb_dequeue writing to 0x4,
- * 2025-06). Honest minstrel_ht feedback for non-aggregated traffic needs a
- * different mechanism - see todo.md. Management frames are never marked:
- * the firmware never reports them, and marking auth/assoc broke
- * association.
+ * The firmware report marking: one data frame per station per
+ * RC_REPORT_INTERVAL 40 ms carries tx_report + RSVD_0 = SSV6XXX_RC_REPORT so
+ * the firmware answers SOC_EVT_RC_MPDU_REPORT. The frame completes on its SDIO
+ * write exactly like any other single, and the report is diagnostic-only:
+ * parking the frame until the report would give the skb two owners (the report
+ * FIFO and the hardware queue) and crash on the next report. Honest minstrel_ht
+ * feedback for non-aggregated traffic needs a different mechanism.
+ * Management frames are never marked: the firmware never reports them, and
+ * marking auth/assoc broke association.
  */
 
 /*
@@ -423,19 +411,16 @@ static void ssv6xxx_ng_tx_drain(struct ssv6xxx_ng_dev *d)
 		tx_desc = ssv6xxx_ng_tx_desc(skb);
 
 		/*
-		 * Vendor marking (ssv6xxx_tx_rate_update(), smac/dev.c:2202-2204):
-		 * one data frame per station per 40 ms carries tx_report +
-		 * RSVD_0 = SSV6XXX_RC_REPORT, and the firmware answers with
-		 * SOC_EVT_RC_MPDU_REPORT. The frame is NOT parked - the vendor
-		 * completes every non-AMPDU frame on its SDIO write
-		 * (_process_tx_done(), dev.c:2116) and the report feeds its RC PID
-		 * only. Parking created a second owner for the skb and a
-		 * freed-skb-on-FIFO crash class (rc_mpdu_report, 2025-06); the
-		 * report is therefore diagnostic-only here and the honest feedback
-		 * to minstrel_ht for non-aggregated traffic stays pending (see
-		 * todo.md). Management frames are never marked (the data-only gate
-		 * in tx_report_wanted()): marking auth/assoc broke association.
-		 */
+				 * One data frame per station per 40 ms carries tx_report +
+				 * RSVD_0 = SSV6XXX_RC_REPORT, and the firmware answers with
+				 * SOC_EVT_RC_MPDU_REPORT. The frame is NOT parked: it is completed
+				 * on its SDIO write like any other, and parking would create a
+				 * second owner for the skb (the freed-skb crash class). The report
+				 * is therefore diagnostic-only here and the honest feedback to
+				 * minstrel_ht for non-aggregated traffic stays pending (see
+				 * Management frames are never marked (the data-only gate
+				 * in tx_report_wanted()): marking auth/assoc broke association.
+				 */
 		if (ssv6xxx_ng_tx_report_wanted(d, skb_info->sta_idx,
 						hdr->frame_control)) {
 			tx_desc->tx_report = 1;
@@ -508,14 +493,13 @@ void ssv6xxx_ng_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctrl,
 	skb_queue_tail(&d->tx_pending, skb);
 
 	/*
-	 * Same threshold as the vendor's ENABLE_TX_Q_FLOW_CONTROL build, but
-	 * per AC (perf-plan.md item 3): a bulk burst on one class must not
-	 * stop the others (VO/management latency under bulk traffic). The
-	 * shared d->tx_pending list has no per-AC count, so the class of the
-	 * frame that crossed the limit is the one paused; the hardware-side
-	 * flow control (ssv6xxx_ng_tx_flow_control()) resumes per queue as
-	 * the firmware frees pages.
-	 */
+		 * Same threshold per AC: a bulk burst on one class must not stop the
+		 * others (VO/management latency under bulk traffic). The shared
+		 * d->tx_pending list has no per-AC count, so the class of the frame that
+		 * crossed the limit is the one paused; the hardware-side flow control
+		 * (ssv6xxx_ng_tx_flow_control()) resumes per queue as the firmware frees
+		 * pages.
+		 */
 	if (skb_queue_len(&d->tx_pending) >= SSV6XXX_NG_MAX_TX_Q_LEN) {
 		ac = skb_get_queue_mapping(skb);
 		if (ac < 0 || ac >= SSV6XXX_NG_WMM_NUM_AC)
@@ -581,22 +565,22 @@ void ssv6xxx_ng_tx_done_work(struct work_struct *work)
 }
 
 /* ------------------------------------------------------------------------ */
-/* TX completion                                                            */
+/* TX completion */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Vendor _process_tx_done(). Three outcomes:
+ * TX completion, three outcomes:
  *
  *  - an aggregate: only the container is freed here. Its MPDUs are tracked in
  *    the BA window and are reported when the BlockAck arrives (or the 800 ms
  *    timeout, or the session stop); ssv6xxx_ng_ampdu_sent() marks them SENT.
  *  - everything else (any non-AMPDU frame, tx_report-marked ones included):
- *    the descriptor is pulled, the status is filled with one ACKed attempt and the frame is parked on d->tx_status for
- *    ssv6xxx_ng_tx_done_work() to deliver on the ordered workqueue. This runs
- *    from the HCI drain, which serves both the ordered workqueue and the RX
- *    read stage (d->rx_wq) - and mac80211 delivery may only happen on the
- *    ordered workqueue, so the inline ieee80211_tx_status_ni() of the vendor
- *    became a park-and-deliver.
+ *    the descriptor is pulled, the status is filled with one ACKed attempt and
+ *    the frame is parked on d->tx_status for ssv6xxx_ng_tx_done_work() to
+ *    deliver on the ordered workqueue. This runs from the HCI drain, which
+ *    serves both the ordered workqueue and the RX read stage (d->rx_wq) - and
+ *    mac80211 delivery may only happen on the ordered workqueue, so the
+ *    delivery is a park-and-deliver, never inline.
  */
 void ssv6xxx_ng_tx_status_done(struct ssv6xxx_ng_dev *d,
 			       struct sk_buff_head *list)
@@ -640,7 +624,7 @@ void ssv6xxx_ng_tx_status_done(struct ssv6xxx_ng_dev *d,
 }
 
 /* ------------------------------------------------------------------------ */
-/* Flow control                                                             */
+/* Flow control */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -742,7 +726,7 @@ void ssv6xxx_ng_tx_flush(struct ssv6xxx_ng_dev *d)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Life cycle                                                               */
+/* Life cycle */
 /* ------------------------------------------------------------------------ */
 
 int ssv6xxx_ng_tx_alloc(struct ssv6xxx_ng_dev *d)

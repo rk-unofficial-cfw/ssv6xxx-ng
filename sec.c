@@ -2,12 +2,10 @@
 /*
  * ssv6xxx-ng - hardware decryption (RX crypto offload)
  *
- * See sec.h for the scope and the mechanism; this file is the port of the
- * vendor's hardware security path, reduced to what a single-VIF station
- * driver with RX-only offload needs. Every vendor function it replaces is
- * named in the comment next to its port.
+ * See sec.h for the scope and the mechanism; this file is the hardware security
+ * path, reduced to what a single-VIF station driver with RX-only offload needs.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include <linux/etherdevice.h>
@@ -19,7 +17,7 @@
 #include "ssv6xxx_ng.h"
 #include "sec.h"
 
-/* vendor hw_update_watch_wsid(): retry count for the WSID_OP command. */
+/* Retry count for the WSID_OP command. */
 #define SSV6XXX_NG_WSID_CMD_RETRY	20
 
 bool ssv6xxx_ng_hw_decrypt_enabled(struct ssv6xxx_ng_dev *d)
@@ -28,16 +26,15 @@ bool ssv6xxx_ng_hw_decrypt_enabled(struct ssv6xxx_ng_dev *d)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Cipher selection (vendor _prepare_key(), smac/dev.c:1288)                 */
+/* Cipher selection */
 /* ------------------------------------------------------------------------ */
 
 /*
  * Map a mac80211 cipher onto the SSV_CIPHER_E id the SCRT registers use.
  * Ciphers this driver does not offload return SSV_CIPHER_INVALID: .set_key()
- * then returns -EOPNOTSUPP and mac80211 keeps its software crypto, exactly
- * like the vendor's fallthrough. The GENERATE_MMIC flag for TKIP mirrors the
- * vendor (a hardware-encrypt request mac80211 ignores once the key falls
- * back to software); CCMP's SW_MGMT flags only concern hardware TX
+ * then returns -EOPNOTSUPP and mac80211 keeps its software crypto. The
+ * GENERATE_MMIC flag for TKIP is set because mac80211 ignores it once the key
+ * falls back to software; CCMP's SW_MGMT flags only concern hardware TX
  * encryption, which is out of scope here.
  */
 static enum ssv6xxx_ng_cipher ssv6xxx_ng_prepare_key(struct ieee80211_key_conf *key)
@@ -66,8 +63,7 @@ static u8 ssv6xxx_ng_cipher_to_me(enum ssv6xxx_ng_cipher cipher)
 }
 
 /* ------------------------------------------------------------------------ */
-/* SCRT cipher selectors (vendor ssv6200_hw_set_pair_type/group_type,        */
-/* smac/dev.c:832-861)                                                       */
+/* SCRT cipher selectors */
 /* ------------------------------------------------------------------------ */
 
 static void ssv6xxx_ng_hw_set_pair_type(struct ssv6xxx_ng_dev *d, u8 type)
@@ -93,8 +89,7 @@ static void ssv6xxx_ng_hw_set_group_type(struct ssv6xxx_ng_dev *d, u8 type)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Firmware WSID watch list (vendor hw_update_watch_wsid(),                  */
-/* smac/dev.c:865-915)                                                       */
+/* Firmware WSID watch list */
 /* ------------------------------------------------------------------------ */
 
 static int ssv6xxx_ng_wsid_op(struct ssv6xxx_ng_dev *d, u8 ops, u8 wsid_idx,
@@ -134,7 +129,7 @@ static int ssv6xxx_ng_wsid_op(struct ssv6xxx_ng_dev *d, u8 ops, u8 wsid_idx,
 	memcpy(&params->target_wsid[0], addr, ETH_ALEN);
 	params->hw_security = hw_security;
 
-	/* Vendor retry loop: the command path has no resource check. */
+	/* Retry loop: the command path has no resource check. */
 	while ((ret = ssv6xxx_ng_hci_send_cmd(d, skb)) != 0 && retry--)
 		dev_dbg(d->dev, "ssv6xxx_ng: sec: WSID op %u retry %d\n",
 			ops, SSV6XXX_NG_WSID_CMD_RETRY - retry);
@@ -165,10 +160,9 @@ void ssv6xxx_ng_sta_sec_add(struct ssv6xxx_ng_dev *d,
 		return;
 
 	/*
-	 * Vendor ssv6200_sta_add(): a hardware WSID starts on the software
-	 * side of the firmware watch list; .set_key() promotes it to
-	 * SSV6XXX_WSID_SEC_HW when a key is installed.
-	 */
+		 * A hardware WSID starts on the software side of the firmware watch list;
+		 * .set_key() promotes it to SSV6XXX_WSID_SEC_HW when a key is installed.
+		 */
 	ssv6xxx_ng_wsid_op(d, SSV6XXX_WSID_OPS_HWWSID_PAIRWISE_SET_TYPE,
 			   (u8)priv->hw_wsid, priv->addr, SSV6XXX_WSID_SEC_SW);
 
@@ -178,14 +172,12 @@ void ssv6xxx_ng_sta_sec_add(struct ssv6xxx_ng_dev *d,
 		vif_priv = NULL;
 
 	/*
-	 * A group key installed before this station existed (or after a
-	 * sta_add/sta_remove cycle with the key still held) must be
-	 * re-propagated to the new WSID table and the WSID promoted back to
-	 * hardware - the vendor does the same dance for WEP in ssv6200_sta_add
-	 * (smac/dev.c:3938-3947); group keys in station mode always follow the
-	 * association there, so its TKIP/CCMP path never needs it. Here the
-	 * order is not guaranteed.
-	 */
+		 * A group key installed before this station existed (or after a
+		 * sta_add/sta_remove cycle with the key still held) must be re-propagated
+		 * to the new WSID table and the WSID promoted back to hardware. Group
+		 * keys normally follow the association, so this path is rare; here the
+		 * order is not guaranteed.
+		 */
 	if (vif_priv && vif_priv->has_hw_decrypt && vif_priv->group_key_idx) {
 		ssv6xxx_ng_write_group_key(d, vif_priv, priv);
 		ssv6xxx_ng_wsid_op(d, SSV6XXX_WSID_OPS_HWWSID_GROUP_SET_TYPE,
@@ -202,24 +194,21 @@ void ssv6xxx_ng_sta_sec_remove(struct ssv6xxx_ng_dev *d,
 			       struct ssv6xxx_ng_sta *priv)
 {
 	/*
-	 * The vendor only messages the firmware about software WSIDs
-	 * (>= SSV_NUM_HW_STA) here, and this driver's single station always
-	 * occupies hardware WSID 0: a no-op unless that changes.
-	 */
+		 * Firmware notification for the WSID watch list: this driver's single
+		 * station always occupies hardware WSID 0, so there is nothing to message
+		 * unless that changes.
+		 */
 }
 
 /* ------------------------------------------------------------------------ */
-/* Key table writes (vendor _write_pairwise_key_to_hw(),                     */
-/* _write_group_key_to_hw(), _set_aes_tkip_hw_crypto_group_key(),            */
-/* smac/dev.c:1122-1260, SSV6200_ECO branch)                                 */
+/* Key table writes */
 /* ------------------------------------------------------------------------ */
 
 /*
- * The hardware derives WSID N's security block from the single base
- * programmed into ADR_SCRT_SET[SCRT_PKT_ID] as base + 0x10000 * N — that is
- * why the vendor always indexes hw_sec_key[0] and scales by 0x10000
- * (smac/dev.c:1175-1180, 1195-1197). init_mac() warns if its packet buffer
- * allocations ever drift from that layout.
+ * The hardware derives WSID N's security block from the single base programmed
+ * into ADR_SCRT_SET[SCRT_PKT_ID] as base + 0x10000 * N — which is why only
+ * hw_sec_key[0] is ever indexed, scaled by 0x10000. init_mac() warns if its
+ * packet buffer allocations ever drift from that layout.
  */
 static u32 ssv6xxx_ng_sec_key_tbl(struct ssv6xxx_ng_dev *d, int wsid)
 {
@@ -252,13 +241,11 @@ static u32 ssv6xxx_ng_sta_key_word(u8 pair_key_idx, u8 group_key_idx)
 }
 
 /*
- * The vendor keeps a shadow struct ssv6xxx_hw_sec per VIF and writes the
- * sta_key block out of it; the only fields that differ from the reset state
- * are the key bytes and the two index nibbles, so the block is composed here
- * instead. pair_key_idx is always 0 for the ciphers this driver offloads
- * (pairwise keys are keyidx 0, vendor smac/dev.c:1191), and the PN fields
- * install as zero like the vendor's fresh shadow does. struct
- * ssv6xxx_hw_sta_key = header word + 8 key words + 4 PN words.
+ * The key block is composed here instead of written out of a shadow struct: the
+ * only fields that differ from the reset state are the key bytes and the two
+ * index nibbles. pair_key_idx is always 0 for the ciphers this driver offloads
+ * (pairwise keys are keyidx 0), and the PN fields install as zero.
+ * struct ssv6xxx_hw_sta_key = header word + 8 key words + 4 PN words.
  */
 #define SSV6XXX_NG_STA_KEY_WORDS	13
 
@@ -271,7 +258,7 @@ static int ssv6xxx_ng_write_pairwise_key(struct ssv6xxx_ng_dev *d,
 	u32 address;
 	unsigned int i;
 
-	/* vendor _write_pairwise_key_to_hw(): NULL/invalid station guard. */
+	/* NULL/invalid station guard. */
 	if (!sta_priv || sta_priv->hw_wsid < 0 ||
 	    sta_priv->hw_wsid >= SSV_RC_MAX_STA) {
 		dev_err(d->dev, "ssv6xxx_ng: sec: pairwise key without a "
@@ -306,12 +293,11 @@ static void ssv6xxx_ng_write_group_key(struct ssv6xxx_ng_dev *d,
 	int wsid = sta_priv ? sta_priv->hw_wsid : -1;
 
 	/*
-	 * vendor _write_group_key_to_hw(): the group key material goes into
-	 * the (keyidx - 1) slot of the WSID's table, then the sta_key header
-	 * word is rewritten so the hardware picks the new group slot. The
-	 * material comes from the VIF shadow (vif_priv->group_key), like the
-	 * vendor's sramKey shadow.
-	 */
+		 * The group key material goes into the (keyidx - 1) slot of the WSID's
+		 * table, then the sta_key header word is rewritten so the hardware picks
+		 * the new group slot. The material comes from the VIF shadow
+		 * (vif_priv->group_key).
+		 */
 	if (wsid < 0 || wsid >= SSV_RC_MAX_STA || keyidx == 0)
 		return;
 
@@ -331,7 +317,7 @@ static void ssv6xxx_ng_write_group_key(struct ssv6xxx_ng_dev *d,
 }
 
 /* ------------------------------------------------------------------------ */
-/* mac80211 .set_key() (vendor ssv6200_set_key(), smac/dev.c:1803-2103)      */
+/* mac80211 .set_key() */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -366,7 +352,7 @@ int ssv6xxx_ng_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	struct ssv6xxx_ng_sta *slot;
 	u8 me;
 
-	/* Vendor: no security capability, no hardware crypto at all. */
+	/* No security capability: no hardware crypto at all. */
 	if (!ssv6xxx_ng_hw_decrypt_enabled(d)) {
 		dev_dbg(d->dev, "ssv6xxx_ng: sec: hardware decryption off\n");
 		return -EOPNOTSUPP;
@@ -391,7 +377,7 @@ int ssv6xxx_ng_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	switch (cmd) {
 	case SET_KEY:
 		if (key->keyidx == 0) {
-			/* Pairwise (vendor _set_pairwise_key_tkip_ccmp()). */
+			/* Pairwise keys. */
 			if (!sta_priv) {
 				dev_err(d->dev, "ssv6xxx_ng: sec: pairwise "
 					"key without a station\n");
@@ -422,7 +408,7 @@ int ssv6xxx_ng_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 				"(%d bytes) installed for wsid %d\n",
 				key->keyidx, key->keylen, slot->hw_wsid);
 		} else {
-			/* Group (vendor _set_group_key_tkip_ccmp()). */
+			/* Group keys. */
 			unsigned int i;
 
 			vif_priv->group_cipher = me;
@@ -432,19 +418,18 @@ int ssv6xxx_ng_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			key->hw_key_idx = key->keyidx;
 
 			/*
-			 * Keep the material in the VIF shadow so a later
-			 * sta_add() can re-propagate it (vendor sramKey).
-			 */
+						 * Keep the material in the VIF shadow so a later
+						 * sta_add() can re-propagate it.
+						 */
 			memset(vif_priv->group_key[key->keyidx - 1], 0,
 			       SECURITY_KEY_LEN);
 			memcpy(vif_priv->group_key[key->keyidx - 1], key->key,
 			       min_t(u32, key->keylen, SECURITY_KEY_LEN));
 
 			/*
-			 * vendor _set_aes_tkip_hw_crypto_group_key() runs per
-			 * station: every WSID's table gets the key material
-			 * and the updated group slot index.
-			 */
+						 * Runs per station: every WSID's table gets the key
+						 * material and the updated group slot index.
+						 */
 			for (i = 0; i < SSV_RC_MAX_STA; i++) {
 				if (!d->sta[i].valid)
 					continue;
@@ -454,10 +439,9 @@ int ssv6xxx_ng_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			ssv6xxx_ng_hw_set_group_type(d, me);
 
 			/*
-			 * One firmware message, for the station the vendor would
-			 * pick (the first on the VIF's list — here the single
-			 * registered station).
-			 */
+						 * One firmware message, for the single registered
+						 * station.
+						 */
 			for (i = 0; i < SSV_RC_MAX_STA; i++) {
 				if (!d->sta[i].valid ||
 				    d->sta[i].hw_wsid < 0 ||
@@ -478,7 +462,7 @@ int ssv6xxx_ng_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 
 	case DISABLE_KEY:
 		if (key->keyidx == 0) {
-			/* Vendor: pair type back to ME_NONE, sta flag off. */
+			/* Pair type back to ME_NONE, sta flag off. */
 			if (sta_priv)
 				sta_priv->has_hw_decrypt = false;
 			slot = sta ? ssv6xxx_ng_sta_slot(d, sta->addr) : NULL;
@@ -506,10 +490,9 @@ int ssv6xxx_ng_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	mutex_unlock(&d->lock);
 
 	/*
-	 * Decrypt-only offload: mac80211 keeps its software key so TX frames
-	 * still arrive encrypted (vendor CONFIG_SSV_HW_ENCRYPT_SW_DECRYPT
-	 * intent, implemented coherently — see sec.h). The hardware state
-	 * above only drives the RX path.
-	 */
+		 * Decrypt-only offload: mac80211 keeps its software key so TX frames
+		 * still arrive encrypted (spec.md §5.8). The hardware state above only
+		 * drives the RX path.
+		 */
 	return -EOPNOTSUPP;
 }

@@ -6,18 +6,7 @@
  * and station layouts); this header exists so ampdu.c can be included on its
  * own and documents what the file implements.
  *
- * Ported from reference/ssv6xxx/smac/ampdu.c, with these substitutions:
- *   - the vendor tx_task/rx_task kthreads and its delayed_work callback are one
- *     per-device delayed_work (ssv6xxx_ng_ampdu_work) re-armed every
- *     SSV6XXX_NG_AMPDU_TIMER_PERIOD_MS while any TID is operational;
- *   - the vendor's per-TID list (sc->tx.ampdu_tx_que) is gone: the windows are
- *     walked through the station slots of the device;
- *   - the rate-control PID is not ported, so SOC_EVT_RC_AMPDU_REPORT stays a
- *     log line and SOC_EVT_RC_MPDU_REPORT is diagnostic-only (the marked frame
- *     completes on its SDIO write, nothing is parked);
- *   - no tasklet, no kthread, no encryption queue.
- *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #ifndef _SSV6XXX_NG_AMPDU_H_

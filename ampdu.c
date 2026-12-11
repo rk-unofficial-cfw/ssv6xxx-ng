@@ -2,43 +2,28 @@
 /*
  * ssv6xxx-ng - A-MPDU: TX aggregation, BA session, firmware reports
  *
- * Port of reference/ssv6xxx/smac/ampdu.c. The vendor algorithm is reproduced
- * function by function (delimiter + CRC, 64-slot SSN/BA window, incremental
- * aggregation through cur_ampdu_pkt/early_aggr_ampdu_q, BA/NO-BA driven
- * release, the 3/2/2 firmware retry ladder and the 800 ms BA timeout); what
- * changed is the execution model:
+ * One 64-slot SSN/BA window per TID, incremental aggregation, the 3/2/2
+ * firmware retry ladder and the 800 ms BA timeout (spec.md §5.7). Rate control
+ * is mac80211's minstrel_ht.
  *
- *  - the vendor runs the work from its tx_task/rx_task kthreads, a timer
- *    callback and _process_tx_done()/_process_rx_q(). Here the aggregation
- *    happens in the existing tx_work/rx_work (process context, one drainer at
- *    a time) plus one per-device delayed_work that flushes half-built
- *    aggregates and expires the BA timeout - and only while at least one TID
- *    is operational. No tasklet, no kthread.
+ * Execution model: the aggregation runs in the existing tx_work/rx_work
+ * (process context, one drainer at a time) plus one per-device delayed_work
+ * that flushes half-built aggregates and expires the BA timeout - and only
+ * while at least one TID is operational. No tasklet, no kthread.
  *
- *  - the vendor keeps a global list of TIDs (sc->tx.ampdu_tx_que). Here the
- *    window lives in struct ssv6xxx_ng_sta (one per station slot) and the
- *    delayed work walks the occupied slots.
- *
- *  - the rate-control PID (ssv_rc.c/ssv_ht_rc.c) is not ported. The retry
- *    ladder is built from the HT data rate mac80211 picked plus the legacy
- *    control rate of the single-MPDU path (ssv6xxx_ng_ampdu_build_ladder());
- *    SOC_EVT_RC_AMPDU_REPORT stays a debug line and SOC_EVT_RC_MPDU_REPORT is
- *    diagnostic-only: the marked single MPDU is completed on its SDIO write
- *    like any other, the event only logs the firmware's view of it.
- *
- * Locking: d->ampdu_mutex protects the TID state, the window array, the
- * retry/early queues and the report FIFOs. The lock order is d->ampdu_mutex
- * before d->hci_mutex (an aggregate is handed to the HCI under it), and
- * d->tx.drain_mutex before d->ampdu_mutex (the HCI drain calls
- * ssv6xxx_ng_ampdu_sent() on an aggregate that just reached SDIO). There is no
- * path taking drain_mutex under ampdu_mutex, so the two never deadlock.
+ * Locking: d->ampdu_mutex protects the TID state, the window array and the
+ * retry/early queues. The lock order is d->ampdu_mutex before d->hci_mutex (an
+ * aggregate is handed to the HCI under it), and d->tx.drain_mutex before
+ * d->ampdu_mutex (the HCI drain calls ssv6xxx_ng_ampdu_sent() on an aggregate
+ * that just reached SDIO). There is no path taking drain_mutex under
+ * ampdu_mutex, so the two never deadlock.
  *
  * ieee80211_tx_status*(), ieee80211_free_txskb(), ieee80211_rx() and the BA
  * stop callback are never called with ampdu_mutex held: released MPDUs are
- * moved to a local sk_buff_head (the vendor's release_queue) and reported once
- * the mutex is dropped.
+ * moved to a local sk_buff_head (the release queue) and reported once the
+ * mutex is dropped.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include <linux/kernel.h>
@@ -60,7 +45,7 @@
 	(SSV6XXX_NG_HCI_FLAGS_ENQUEUE_HEAD | SSV6XXX_NG_HCI_FLAGS_NO_FLOWCTRL)
 
 /* ------------------------------------------------------------------------ */
-/* Small helpers                                                            */
+/* Small helpers */
 /* ------------------------------------------------------------------------ */
 
 static inline struct ssv6xxx_ng_sta *
@@ -105,7 +90,7 @@ ssv6xxx_ng_tid_of(struct ssv6xxx_ng_dev *d, struct ieee80211_sta *sta,
 	return &priv->ampdu_tid[tidno];
 }
 
-/* Vendor _is_skb_q_empty(): is the hardware queue this AC feeds empty? */
+/* Is the hardware queue this AC feeds empty? */
 static bool ssv6xxx_ng_skb_q_empty(struct ssv6xxx_ng_dev *d,
 				   struct sk_buff *skb)
 {
@@ -123,14 +108,13 @@ static bool ssv6xxx_ng_skb_q_empty(struct ssv6xxx_ng_dev *d,
 }
 
 /* ------------------------------------------------------------------------ */
-/* Delimiter                                                                */
+/* Delimiter */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Vendor ssv6200_ampdu_add_delimiter_and_crc32(): NAV 48 us, pad the MPDU to a
- * 4-byte boundary *plus* the 4 FCS bytes, then push the delimiter carrying the
- * original length + FCS and the CRC over its two length bytes. Returns false
- * when skb_padto() had to free the skb.
+ * NAV 48 us, pad the MPDU to a 4-byte boundary *plus* the 4 FCS bytes, then
+ * push the delimiter carrying the original length + FCS and the CRC over its
+ * two length bytes. Returns false when skb_padto() had to free the skb.
  */
 static bool ssv6xxx_ng_ampdu_add_delimiter(struct sk_buff *mpdu)
 {
@@ -178,35 +162,28 @@ static void ssv6xxx_ng_ampdu_strip_delimiter(struct sk_buff *mpdu)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Aggregate container                                                      */
+/* Aggregate container */
 /* ------------------------------------------------------------------------ */
 
 /*
  * Bytes of MPDUs a container may hold: the smaller of half the pool and what
  * the firmware has free right now.
  *
- * The vendor divides a pool counter that it also decrements per TX pbuf
- * allocation on the host. Here that counter (tx_page_available) is static -
- * only the RX/security pbuf allocations move it - so sizing on it alone always
- * produced aggregates of half the whole MMU (62 pages of 126) regardless of how
- * little was free. The firmware returns an aggregate's pages only when it
- * completes it, so an aggregate bigger than the free pool cannot go out at all:
- * the drain wrote one aggregate per round and left the queue empty behind it
- * ("q1 held back: 15680 bytes need 62 pages, have pages 47", measured 2026-12 -
- * one write every 5-20 ms, ~31 Mbit/s).
- *
- * tx_page_free is the drain's last reported free count (hci.c, READ_ONCE, only
- * ever stale by one round), so an aggregate is sized to fit what is there now.
- * The divider still applies to the static pool, which is what leaves room for
- * the next aggregate and for the management queue as the vendor intends; the
- * free count then caps it further.
+ * tx_page_available is static - only the RX/security pbuf allocations move it -
+ * so sizing on it alone always produced aggregates of half the whole MMU
+ * (62 pages of 126) regardless of how little was free, and an aggregate bigger
+ * than the free pool cannot go out at all (the firmware returns its pages only
+ * on completion): the drain then wrote one aggregate per round and left the
+ * queue empty behind it. tx_page_free is the drain's last reported free count
+ * (hci.c, READ_ONCE, only ever stale by one round), so an aggregate is sized to
+ * fit what is there now; the divider still applies to the static pool, which
+ * leaves room for the next aggregate and for the management queue.
  *
  * The floor matters: with the pool momentarily at 0 the size would collapse to
  * nothing, the container would be rejected by the tailroom check in
  * ssv6xxx_ng_ampdu_put_mpdu() and the frames would be dropped through the
  * "cannot fit an empty container" path. At SSV6XXX_NG_AMPDU_MIN_PAGES the
- * aggregate is merely held back by hci_xmit() until pages return - the same
- * wait, without losing frames.
+ * aggregate is merely held back by hci_xmit() until pages return.
  */
 static u32 ssv6xxx_ng_ampdu_max_container(struct ssv6xxx_ng_dev *d)
 {
@@ -227,11 +204,10 @@ static u32 ssv6xxx_ng_ampdu_max_container(struct ssv6xxx_ng_dev *d)
 }
 
 /*
- * Vendor _alloc_ampdu_skb(): the container must hold up to
- * SSV_GET_MAX_AMPDU_SIZE() bytes of MPDUs, so that is what is allocated (see
- * ssv6xxx_ng_ampdu_max_container() for what that maximum is here). headroom
- * leaves room for the descriptor and the aggregate header, which live at
- * skb->head.
+ * The container must hold up to SSV_GET_MAX_AMPDU_SIZE() bytes of MPDUs, so
+ * that is what is allocated (see ssv6xxx_ng_ampdu_max_container() for what
+ * that maximum is here). headroom leaves room for the descriptor and the
+ * aggregate header, which live at skb->head.
  *
  * `hdr->sta_idx` is copied from the first MPDU put into the container and is
  * what the descriptor fill reads (it resolves the WSID). A container that was
@@ -268,7 +244,7 @@ static struct sk_buff *ssv6xxx_ng_ampdu_alloc(struct ssv6xxx_ng_dev *d,
 
 	/*
 	 * The aggregate body starts 4-byte aligned: the firmware walks the
-	 * delimiters with word loads (vendor reserves the same way).
+	 * delimiters with word loads, so the headroom reserves that much.
 	 */
 	payload = ampdu->data + headroom - d->sh.tx_desc_len;
 	offset = ((size_t)payload) % 4U;
@@ -291,13 +267,13 @@ static struct sk_buff *ssv6xxx_ng_ampdu_alloc(struct ssv6xxx_ng_dev *d,
 }
 
 /*
- * Vendor _put_mpdu_to_ampdu(): copy the (already delimited) MPDU into the
- * container and adopt the first MPDU's tx_info, queue mapping and rates.
+ * Copy the (already delimited) MPDU into the container and adopt the first
+ * MPDU's tx_info, queue mapping and rates.
  *
  * Returns false when there is no tailroom: the container is untouched and
  * @mpdu is still unlinked anywhere, so the caller owns it and must complete
- * it (the vendor BUG_ONs here; bailing out silently would orphan an MPDU
- * the caller had already dequeued - leaked, never completed).
+ * it (bailing out silently would orphan an MPDU the caller had already
+ * dequeued - leaked, never completed).
  */
 static bool ssv6xxx_ng_ampdu_put_mpdu(struct ssv6xxx_ng_dev *d,
 				      struct sk_buff *ampdu,
@@ -343,15 +319,14 @@ static bool ssv6xxx_ng_ampdu_put_mpdu(struct ssv6xxx_ng_dev *d,
 }
 
 /* ------------------------------------------------------------------------ */
-/* Window bookkeeping                                                       */
+/* Window bookkeeping */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Vendor _sync_ampdu_pkt_arr(): install every MPDU of the aggregate in
- * aggr_pkts[ssn % 64], advance the window head on the first insertion and
- * count the occupancy. Returns false when an SSN is already held by another
- * skb: the aggregate is then not sent, which is how the vendor refuses a
- * duplicate sequence number.
+ * Install every MPDU of the aggregate in aggr_pkts[ssn % 64], advance the
+ * window head on the first insertion and count the occupancy. Returns false
+ * when an SSN is already held by another skb: the aggregate is then not sent,
+ * which is how a duplicate sequence number is refused.
  */
 static bool ssv6xxx_ng_ampdu_sync_window(struct ssv6xxx_ng_dev *d,
 					 struct ssv6xxx_ng_ampdu_tid *tid,
@@ -437,8 +412,8 @@ static void ssv6xxx_ng_ampdu_retry_unlink(struct ssv6xxx_ng_ampdu_tid *tid,
 }
 
 /*
- * Vendor _release_frames(): pop the head of the window while it is DONE or
- * DROPPED, moving those skbs to the caller's release list.
+ * Pop the head of the window while it is DONE or DROPPED, moving those skbs
+ * to the caller's release list.
  */
 static void ssv6xxx_ng_ampdu_release_frames(struct ssv6xxx_ng_dev *d,
 					    struct ssv6xxx_ng_ampdu_tid *tid,
@@ -479,8 +454,8 @@ static void ssv6xxx_ng_ampdu_release_frames(struct ssv6xxx_ng_dev *d,
 }
 
 /*
- * Vendor _mark_skb_retry(): RETRY until SSV_AMPDU_retry_counter_max, then
- * DROPPED. The retry bit is set on the first retry only.
+ * RETRY until SSV_AMPDU_retry_counter_max, then DROPPED. The retry bit is set
+ * on the first retry only.
  */
 static int ssv6xxx_ng_ampdu_mark_retry(struct ssv6xxx_ng_skb_info *info,
 				       struct sk_buff *skb)
@@ -525,7 +500,7 @@ static bool ssv6xxx_ng_ampdu_retry_linked(struct ssv6xxx_ng_ampdu_tid *tid,
 	return false;
 }
 
-/* Vendor _collect_retry_frames(): move every RETRY MPDU to the retry queue. */
+/* Move every RETRY MPDU to the retry queue. */
 static int ssv6xxx_ng_ampdu_collect_retry(struct ssv6xxx_ng_ampdu_tid *tid)
 {
 	u16 ssn, head, end;
@@ -565,7 +540,7 @@ static int ssv6xxx_ng_ampdu_collect_retry(struct ssv6xxx_ng_ampdu_tid *tid)
  */
 static bool ssv6xxx_ng_ampdu_fill_tried_rates(struct sk_buff *skb);
 
-/* Vendor _flush_release_queue(): report released MPDUs, no mutex held. */
+/* Report released MPDUs, no mutex held. */
 static void ssv6xxx_ng_ampdu_flush_release(struct ssv6xxx_ng_dev *d,
 					   struct sk_buff_head *release)
 {
@@ -588,8 +563,8 @@ static void ssv6xxx_ng_ampdu_flush_release(struct ssv6xxx_ng_dev *d,
 		 * An acked MPDU reports one attempt at the rate it was queued
 		 * with (the firmware's internal retries before the BlockAck are
 		 * not visible per MPDU). A failed MPDU reports the ladder the
-		 * firmware says it actually tried (perf-plan.md item 1.2, from
-		 * the NO-BA event): minstrel_ht then charges the real attempts
+		 * firmware says it actually tried (from the NO-BA event):
+		 * minstrel_ht then charges the real attempts
 		 * with no success, which is what moves the rate down.
 		 */
 		if (done) {
@@ -649,13 +624,13 @@ static bool ssv6xxx_ng_ampdu_fill_tried_rates(struct sk_buff *skb)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Send                                                                     */
+/* Send */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Vendor ssv6200_ampdu_add_txinfo_and_send_HCI(): the descriptor is built by
- * the shared TX path (so header parsing, queue mapping and duration
- * arithmetic cannot drift), then forced into the A-MPDU shape.
+ * The descriptor is built by the shared TX path (so header parsing, queue
+ * mapping and duration arithmetic cannot drift), then forced into the A-MPDU
+ * shape.
  */
 static bool ssv6xxx_ng_ampdu_add_txinfo(struct ssv6xxx_ng_dev *d,
 					struct sk_buff *ampdu)
@@ -692,18 +667,15 @@ static bool ssv6xxx_ng_ampdu_add_txinfo(struct ssv6xxx_ng_dev *d,
 	tx_desc->ack_policy = 0x01;
 
 	/*
-	 * The vendor forces RTS/CTS on an A-MPDU only when mac80211 did not ask
-	 * for protection AND the aggregate is worth it: rts_threshold off, or
-	 * the frame longer than the threshold (ssv6xxx_update_txinfo()). The
-	 * single-MPDU path never sends CTS-to-self either - fill_desc()
-	 * upgrades IEEE80211_TX_RC_USE_CTS_PROTECT to RTS/CTS exactly like
-	 * ssv6xxx_update_txinfo() does.
+	 * RTS/CTS is forced on an A-MPDU only when mac80211 did not ask for
+	 * protection AND the aggregate is worth it: rts_threshold off, or the
+	 * frame longer than the threshold. The single-MPDU path never sends
+	 * CTS-to-self either - fill_desc() upgrades
+	 * IEEE80211_TX_RC_USE_CTS_PROTECT to RTS/CTS.
 	 *
 	 * Order matters: the protection flag must be set BEFORE the per-slot
-	 * durations are computed (vendor: ssv6xxx_add_txinfo() fills the
-	 * descriptor, ssv6xxx_update_txinfo() flips do_rts_cts and only then
-	 * calls ssv6xxx_set_frame_duration(rc_params)), so the RTS/CTS exchange
-	 * is part of rts_cts_nav / frame_consume_time.
+	 * durations are computed, so the RTS/CTS exchange is part of
+	 * rts_cts_nav / frame_consume_time.
 	 */
 	if (!tx_desc->do_rts_cts &&
 	    (d->hw->wiphy->rts_threshold == (u32)-1 ||
@@ -752,12 +724,12 @@ static void ssv6xxx_ng_ampdu_send(struct ssv6xxx_ng_dev *d,
 }
 
 /* ------------------------------------------------------------------------ */
-/* Aggregation                                                              */
+/* Aggregation */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Vendor _queue_early_ampdu(): park the finished aggregate, count its MPDUs
- * against the AC and stop that queue at the upper watermark.
+ * Park the finished aggregate, count its MPDUs against the AC and stop that
+ * queue at the upper watermark.
  */
 static void ssv6xxx_ng_ampdu_queue_early(struct ssv6xxx_ng_dev *d,
 					 struct ssv6xxx_ng_ampdu_tid *tid,
@@ -773,8 +745,8 @@ static void ssv6xxx_ng_ampdu_queue_early(struct ssv6xxx_ng_dev *d,
 }
 
 /*
- * Vendor _flush_early_ampdu_q(): send parked aggregates in order, but only
- * while the whole aggregate still fits in the BA window.
+ * Send parked aggregates in order, but only while the whole aggregate still
+ * fits in the BA window.
  */
 static u32 ssv6xxx_ng_ampdu_flush_early(struct ssv6xxx_ng_dev *d,
 					struct ssv6xxx_ng_ampdu_tid *tid)
@@ -827,10 +799,10 @@ static u32 ssv6xxx_ng_ampdu_flush_early(struct ssv6xxx_ng_dev *d,
 }
 
 /*
- * Vendor _aggr_ampdu_tx_q(): fill cur_ampdu_pkt from the TID queue up to
- * MAX_AGGR_NUM MPDUs / max_size bytes, move it to the early queue when it is
- * full - or when it is the only thing in flight and the hardware queue is
- * empty (the vendor's "aggregate in time" rule) - and then try to send.
+ * Fill cur_ampdu_pkt from the TID queue up to MAX_AGGR_NUM MPDUs / max_size
+ * bytes, move it to the early queue when it is full - or when it is the only
+ * thing in flight and the hardware queue is empty ("aggregate in time") - and
+ * then try to send.
  */
 static void ssv6xxx_ng_ampdu_aggr(struct ssv6xxx_ng_dev *d,
 				  struct ssv6xxx_ng_ampdu_tid *tid,
@@ -921,9 +893,9 @@ static void ssv6xxx_ng_ampdu_aggr(struct ssv6xxx_ng_dev *d,
 }
 
 /*
- * Vendor _aggr_retry_mpdu(), with one deviation: build one aggregate out of
- * the retry queue and dequeue the MPDUs the window head has already moved
- * past (DROPPED) instead of leaving them at the queue head.
+ * Build one aggregate out of the retry queue and dequeue the MPDUs the window
+ * head has already moved past (DROPPED) instead of leaving them at the queue
+ * head.
  */
 static struct sk_buff *
 ssv6xxx_ng_ampdu_aggr_retry(struct ssv6xxx_ng_dev *d,
@@ -964,15 +936,15 @@ ssv6xxx_ng_ampdu_aggr_retry(struct ssv6xxx_ng_dev *d,
 			struct ssv6xxx_ng_skb_info *info;
 
 			/*
-			 * Deviation from the vendor (_aggr_retry_mpdu()): the
-			 * vendor marks the frame DROPPED with skb_peek() and
-			 * leaves it at the head of the retry queue. It is then
-			 * stuck there forever - every later send_retry() stops
-			 * on it, so retrying is dead for the TID - and once the
-			 * window has released it, the queue head is a freed skb.
-			 * Dequeue and complete it instead; the window slot, when
-			 * it is still this frame's, goes with it (nothing else
-			 * walks back past the head to complete it).
+			 * Dequeue and complete the frame instead of
+			 * leaving it at the head of the retry queue:
+			 * skb_peek() + DROPPED keeps it there forever -
+			 * every later send_retry() stops on it, so
+			 * retrying is dead for the TID - and once the
+			 * window has released it, the queue head is a
+			 * freed skb. The window slot, when it is still
+			 * this frame's, goes with it (nothing else walks
+			 * back past the head to complete it).
 			 */
 			mpdu = __skb_dequeue(retry_queue);
 			info = ssv6xxx_ng_skb_info(mpdu);
@@ -1026,10 +998,10 @@ ssv6xxx_ng_ampdu_aggr_retry(struct ssv6xxx_ng_dev *d,
 }
 
 /*
- * Vendor ssv6200_ampdu_send_retry(): re-send the retry queue as aggregates at
- * the head of the hardware queue. When the lowest rate cannot be aggregated
- * any more (ampdu_max_transmit_length[] == 0, i.e. minstrel dropped to a
- * legacy rate) the MPDUs go out unaggregated instead.
+ * Re-send the retry queue as aggregates at the head of the hardware queue.
+ * When the lowest rate cannot be aggregated any more
+ * (ampdu_max_transmit_length[] == 0, i.e. minstrel dropped to a legacy rate)
+ * the MPDUs go out unaggregated instead.
  */
 static void ssv6xxx_ng_ampdu_send_retry(struct ssv6xxx_ng_dev *d,
 					struct ssv6xxx_ng_ampdu_tid *tid,
@@ -1086,11 +1058,10 @@ static void ssv6xxx_ng_ampdu_send_retry(struct ssv6xxx_ng_dev *d,
 	/*
 	 * Legacy rate: the firmware refuses aggregates for these MPDUs.
 	 *
-	 * The vendor re-sends them one at a time, which is not safe here:
-	 * collect_retry() leaves the frame in the BA window (the vendor's
-	 * _sync_ampdu_pkt_arr() re-installs it there), and a single MPDU
-	 * completed through tx_status_done() is freed by mac80211 - the window
-	 * slot would keep pointing at freed memory for the next ba_walk(),
+	 * Re-sending them one at a time is not safe here: collect_retry()
+	 * leaves the frame in the BA window, and a single MPDU completed
+	 * through tx_status_done() is freed by mac80211 - the window slot
+	 * would keep pointing at freed memory for the next ba_walk(),
 	 * expire() or release_frames(). Handing these sequence numbers out
 	 * outside the BlockAck agreement is also what flush_tid_detach()
 	 * refuses to do: the peer has been told they belong to it.
@@ -1098,9 +1069,7 @@ static void ssv6xxx_ng_ampdu_send_retry(struct ssv6xxx_ng_dev *d,
 	 * Drop them instead, exactly like an MPDU past the retry limit: the
 	 * DROPPED status lets release_frames() retire them at the window head,
 	 * which clears the slot and completes the skb through the one path
-	 * that owns it. The branch is unreachable today (lowest_rate comes from
-	 * an HT-only rate in tx_handler()), so nothing the driver would
-	 * otherwise deliver is lost.
+	 * that owns it.
 	 */
 	while ((retry_skb = __skb_dequeue_tail(&tid->retry_queue)))
 		ssv6xxx_ng_skb_info(retry_skb)->ampdu_tx_status =
@@ -1108,8 +1077,8 @@ static void ssv6xxx_ng_ampdu_send_retry(struct ssv6xxx_ng_dev *d,
 }
 
 /*
- * Vendor ssv6xxx_ampdu_sent(): every MPDU of an aggregate that reached SDIO
- * is SENT and carries the timestamp the BA timeout is measured from.
+ * Every MPDU of an aggregate that reached SDIO is SENT and carries the
+ * timestamp the BA timeout is measured from.
  */
 void ssv6xxx_ng_ampdu_sent(struct ssv6xxx_ng_dev *d, struct sk_buff *ampdu)
 {
@@ -1135,8 +1104,7 @@ void ssv6xxx_ng_ampdu_sent(struct ssv6xxx_ng_dev *d, struct sk_buff *ampdu)
 		 * against the window slot never dereferences an skb the window
 		 * no longer holds (its memory may already be gone), and whatever
 		 * it does still hold is completed exactly once and removed from
-		 * the window. Normally the window is empty here and this is the
-		 * vendor behaviour (ssv6xxx_ampdu_sent() just returns).
+		 * the window. Normally the window is empty here.
 		 */
 		struct sk_buff_head owned;
 		struct sk_buff *mpdu;
@@ -1209,12 +1177,12 @@ void ssv6xxx_ng_ampdu_sent(struct ssv6xxx_ng_dev *d, struct sk_buff *ampdu)
 }
 
 /* ------------------------------------------------------------------------ */
-/* BA / NO-BA / timeout                                                     */
+/* BA / NO-BA / timeout */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Vendor _ba_map_walker(): walk the sequence numbers the firmware listed,
- * resolve each to a bitmap bit and mark the MPDU DONE (bit set) or RETRY.
+ * Walk the sequence numbers the firmware listed, resolve each to a bitmap bit
+ * and mark the MPDU DONE (bit set) or RETRY.
  */
 static u32 ssv6xxx_ng_ampdu_ba_walk(struct ssv6xxx_ng_dev *d,
 				    struct ssv6xxx_ng_ampdu_tid *tid,
@@ -1286,13 +1254,12 @@ static u32 ssv6xxx_ng_ampdu_ba_walk(struct ssv6xxx_ng_dev *d,
 			found = ssv6xxx_ng_inc_bit_idx(cur_ssn, ssn, &word_idx,
 						       &bit_idx);
 			/*
-			 * Vendor "idx error 2" (_ba_map_walker()):
-			 * inc_bit_idx() normalises with a single subtraction,
-			 * so a distance >= 64 (an SSN outside the BA window)
-			 * returns true with bit_idx >= 32 or word_idx == 2.
-			 * Using either would read past sn_bit_map[2] or shift
-			 * UB (on ARM: shift mod 32 -> wrong bit). The vendor
-			 * invalidates `found` here; do the same.
+			 * Out-of-window SSN: inc_bit_idx() normalises with a
+			 * single subtraction, so a distance >= 64 (an SSN
+			 * outside the BA window) returns true with bit_idx
+			 * >= 32 or word_idx == 2. Using either would read past
+			 * sn_bit_map[2] or shift UB (on ARM: shift mod 32 ->
+			 * wrong bit). Invalidate `found` here.
 			 */
 			if (found && (word_idx >= 2 || bit_idx >= 32)) {
 				dev_dbg_ratelimited(d->dev, "ssv6xxx_ng: ampdu: "
@@ -1325,7 +1292,7 @@ static u32 ssv6xxx_ng_ampdu_ba_walk(struct ssv6xxx_ng_dev *d,
 	return aggr_num;
 }
 
-/* Vendor _check_timeout(): expire SENT MPDUs at the window head. */
+/* Expire SENT MPDUs at the window head. */
 static u32 ssv6xxx_ng_ampdu_expire(struct ssv6xxx_ng_dev *d,
 				   struct ssv6xxx_ng_ampdu_tid *tid)
 {
@@ -1352,13 +1319,11 @@ static u32 ssv6xxx_ng_ampdu_expire(struct ssv6xxx_ng_dev *d,
 			  msecs_to_jiffies(SSV6XXX_NG_BA_WAIT_TIMEOUT_MS);
 
 		/*
-		 * A frame that is not SENT must NOT stop the walk. It used to
-		 * `break` here, which is a livelock: a frame already marked
-		 * RETRY (or re-sent and marked SENT again with a fresh
-		 * timestamp) kept the whole window from ever expiring, so the
-		 * MPDU stayed in RETRY forever while send_retry() re-queued it
-		 * over and over - "mark 1 MPDUs SENT" repeating every 800 ms for
-		 * the same SSN and the hardware counters frozen.
+		 * A frame that is not SENT must NOT stop the walk: a frame
+		 * already marked RETRY (or re-sent and marked SENT again with a
+		 * fresh timestamp) would keep the whole window from ever
+		 * expiring, so the MPDU stays in RETRY forever while send_retry()
+		 * re-queues it over and over, with the hardware counters frozen.
 		 *
 		 * Skip it and keep looking; only the head's own state gates
 		 * releasing, and _release_frames() handles that.
@@ -1383,8 +1348,8 @@ static u32 ssv6xxx_ng_ampdu_expire(struct ssv6xxx_ng_dev *d,
 }
 
 /*
- * The vendor's post-BA sequence (_postprocess_BA()): collect the retries,
- * re-send them, push out early aggregates and report the released MPDUs.
+ * Post-BA sequence: collect the retries, re-send them, push out early
+ * aggregates and report the released MPDUs.
  */
 static void ssv6xxx_ng_ampdu_postprocess(struct ssv6xxx_ng_dev *d,
 					 struct ssv6xxx_ng_ampdu_tid *tid,
@@ -1400,17 +1365,16 @@ static void ssv6xxx_ng_ampdu_postprocess(struct ssv6xxx_ng_dev *d,
 	mutex_lock(&d->ampdu_mutex);
 
 	/*
-	 * Exactly ONE collect+send pass, as in the vendor: _check_timeout() and
+	 * Exactly ONE collect+send pass per round: _check_timeout() and
 	 * _process_rx_q()/_postprocess_BA() each call the pair once.
 	 *
 	 * Running it twice in the same round is a real bug: collect_retry()
-	 * does not remove the MPDU from the BA window (the vendor leaves it
-	 * there and _sync_ampdu_pkt_arr(retry = true) re-installs it), so a
-	 * second pass picks the same skbs -- still marked RETRY -- out of the
-	 * window again and puts them into a second aggregate carrying the same
-	 * sequence numbers. The peer then loses the block-ack agreement: it
-	 * drops the duplicates, no BlockAck comes back, the frames time out and
-	 * the window ends up empty (head 65535).
+	 * does not remove the MPDU from the BA window, so a second pass picks
+	 * the same skbs -- still marked RETRY -- out of the window again and
+	 * puts them into a second aggregate carrying the same sequence
+	 * numbers. The peer then loses the block-ack agreement: it drops the
+	 * duplicates, no BlockAck comes back, the frames time out and the
+	 * window ends up empty (head 65535).
 	 */
 	if (timeout_check)
 		ssv6xxx_ng_ampdu_expire(d, tid);
@@ -1426,10 +1390,10 @@ static void ssv6xxx_ng_ampdu_postprocess(struct ssv6xxx_ng_dev *d,
 }
 
 /*
- * Vendor ssv6200_ampdu_BA_handler(): the BlockAck the firmware hands up after
- * the hardware already used it. The BA frame sits at skb->data +
- * SSV6XXX_RX_DESC_LEN and the notification block (wsid, tried rates, per-MPDU
- * sequence numbers) trails the frame, still inside skb->len.
+ * The BlockAck the firmware hands up after the hardware already used it. The
+ * BA frame sits at skb->data + SSV6XXX_RX_DESC_LEN and the notification block
+ * (wsid, tried rates, per-MPDU sequence numbers) trails the frame, still inside
+ * skb->len.
  */
 void ssv6xxx_ng_ampdu_ba_handler(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 {
@@ -1475,14 +1439,13 @@ void ssv6xxx_ng_ampdu_ba_handler(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 	}
 
 	/*
-	 * Vendor parity (AMPDU_BA_FRAME_LEN, and skb->len still includes the
-	 * RX descriptor here): a frame of AMPDU_BA_FRAME_LEN bytes or less
-	 * carries no notification block. A bare BA response (descriptor +
-	 * 34-byte frame = 50 bytes) must be dropped, not parsed: the "notify"
-	 * read below would then come from inside the frame itself (bitmap
-	 * tail + FCS) and feed the window walk with garbage. skb->len > 68
-	 * also guarantees the trailing block fits, so no second check is
-	 * needed.
+	 * AMPDU_BA_FRAME_LEN and skb->len still includes the RX descriptor
+	 * here: a frame of AMPDU_BA_FRAME_LEN bytes or less carries no
+	 * notification block. A bare BA response (descriptor + 34-byte frame =
+	 * 50 bytes) must be dropped, not parsed: the "notify" read below would
+	 * then come from inside the frame itself (bitmap tail + FCS) and feed
+	 * the window walk with garbage. skb->len > 68 also guarantees the
+	 * trailing block fits, so no second check is needed.
 	 */
 	if (skb->len <= SSV6XXX_NG_AMPDU_BA_FRAME_LEN) {
 		dev_dbg(d->dev, "ssv6xxx_ng: ampdu: bare BA (%u bytes, no "
@@ -1538,9 +1501,9 @@ void ssv6xxx_ng_ampdu_bar_handler(struct ssv6xxx_ng_dev *d,
 	tid_ssn = le16_to_cpu(bar->tid_frag_ssn);
 
 	/*
-	 * The firmware appends the notification block to the frame; rx.c still
-	 * has to hand the BAR to mac80211, so drop it here (the same rule and
-	 * the same trim the vendor applies to BA responses).
+	 * The firmware appends the notification block to the frame; rx.c
+	 * still has to hand the BAR to mac80211, so drop it here (the same
+	 * trim as for the BA response).
 	 */
 	if (skb->len > SSV6XXX_NG_AMPDU_BA_FRAME_LEN)
 		skb_trim(skb, skb->len - sizeof(struct ampdu_ba_notify_data));
@@ -1562,9 +1525,9 @@ void ssv6xxx_ng_ampdu_bar_handler(struct ssv6xxx_ng_dev *d,
 }
 
 /*
- * Vendor ssv6200_ampdu_no_BA_handler(): the firmware gave up waiting for a
- * BA and lists the sequence numbers it sent without one. Every SENT MPDU in
- * that list becomes RETRY (or DROPPED once the retry budget is spent).
+ * The firmware gave up waiting for a BA and lists the sequence numbers it sent
+ * without one. Every SENT MPDU in that list becomes RETRY (or DROPPED once the
+ * retry budget is spent).
  */
 void ssv6xxx_ng_ampdu_no_ba_handler(struct ssv6xxx_ng_dev *d,
 				    struct sk_buff *skb)
@@ -1649,8 +1612,8 @@ void ssv6xxx_ng_ampdu_no_ba_handler(struct ssv6xxx_ng_dev *d,
 			/*
 			 * Stash the ladder the firmware says it actually tried:
 			 * when the retry budget exhausts this MPDU is DROPPED and
-			 * released, and the tx status must charge the real attempts
-			 * (perf-plan.md item 1.2), not one fake attempt.
+			 * released, and the tx status must charge the real attempts,
+			 * not one fake attempt.
 			 */
 			memcpy(info->tried, notify->tried_rates,
 			       sizeof(info->tried));
@@ -1689,11 +1652,9 @@ void ssv6xxx_ng_ampdu_no_ba_handler(struct ssv6xxx_ng_dev *d,
 			 * They must match: this driver builds rc_params[] from the
 			 * rate mac80211 picked (slot 0 == the same drate). A
 			 * mismatch means the chip is retrying at rates of its own,
-			 * which no host-side rate controller can account for - the
-			 * only case in which the vendor rc_params machinery would
-			 * buy something over minstrel_ht. (asked_rate was captured
-			 * under the mutex above; the window must not be read
-			 * unlocked.)
+			 * which no host-side rate controller can account for.
+			 * (asked_rate was captured under the mutex above; the
+			 * window must not be read unlocked.)
 			 */
 			dev_dbg(d->dev, "ssv6xxx_ng: ampdu: tid %u no BA for %u "
 				"MPDUs: asked %u, firmware tried %d/%d/%d%s, "
@@ -1716,13 +1677,12 @@ drop:
 }
 
 /* ------------------------------------------------------------------------ */
-/* Delayed work: flush, timeout, report fallback                            */
+/* Delayed work: flush, timeout, report fallback */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Vendor ssv6xxx_ampdu_flush(): push a half-filled cur_ampdu_pkt into the
- * early queue and send what can be sent. The vendor does this from its tx_task
- * loop; here the delayed work does, so a partially filled aggregate does not
+ * Push a half-filled cur_ampdu_pkt into the early queue and send what can be
+ * sent. The delayed work calls this, so a partially filled aggregate does not
  * wait indefinitely for the next frame.
  */
 u32 ssv6xxx_ng_ampdu_flush(struct ssv6xxx_ng_dev *d)
@@ -1783,10 +1743,7 @@ u32 ssv6xxx_ng_ampdu_flush(struct ssv6xxx_ng_dev *d)
 }
 
 /*
- * Vendor ssv6xxx_ampdu_check_timeout(): expire SENT MPDUs at the window head,
- * collect the retries and re-send them. The single-MPDU report fallback this
- * delayed work used to carry is gone with the report FIFO (pruned, §5.7):
- * singles complete on their SDIO write, so there is nothing to fall back for.
+ * Expire SENT MPDUs at the window head, collect the retries and re-send them.
  */
 void ssv6xxx_ng_ampdu_check_timeout(struct ssv6xxx_ng_dev *d)
 {
@@ -1837,7 +1794,10 @@ static bool ssv6xxx_ng_ampdu_any_operational(struct ssv6xxx_ng_dev *d)
 	return false;
 }
 
-/* Vendor ssv6200_ampdu_delayed_work_callback_func(). */
+/*
+ * Delayed work callback: flush half-built aggregates and expire the BA
+ * timeout.
+ */
 void ssv6xxx_ng_ampdu_work(struct work_struct *work)
 {
 	struct ssv6xxx_ng_dev *d = container_of(to_delayed_work(work),
@@ -1880,12 +1840,12 @@ void ssv6xxx_ng_ampdu_disarm(struct ssv6xxx_ng_dev *d)
 }
 
 /*
- * Vendor _flush_mpdu(): when a TID cannot be aggregated any more (minstrel
- * dropped to a legacy rate, or mac80211 handed down a non-contiguous
- * sequence number) everything the TID still holds - window, retry queue, early
- * queue and the half-built aggregate - is handed out as single MPDUs and the
- * window is emptied. Without it the window head would sit on a sequence number
- * that is never in the window, and only the 800 ms timeout would notice.
+ * When a TID cannot be aggregated any more (minstrel dropped to a legacy rate,
+ * or mac80211 handed down a non-contiguous sequence number) everything the TID
+ * still holds - window, retry queue, early queue and the half-built aggregate
+ * - is handed out as single MPDUs and the window is emptied. Without it the
+ * window head would sit on a sequence number that is never in the window, and
+ * only the 800 ms timeout would notice.
  *
  * Runs with no mutex held; it takes ampdu_mutex to detach the frames.
  */
@@ -1899,8 +1859,7 @@ void ssv6xxx_ng_ampdu_disarm(struct ssv6xxx_ng_dev *d)
  * are already on air inside an aggregate, they own the sequence numbers
  * the peer has been told about, and re-sending them as single MPDUs
  * outside the BlockAck agreement makes the peer drop or mis-sequence
- * everything after them. The vendor never touches the window here
- * either; it lets the BA (or the 800 ms timeout) retire those frames.
+ * everything after them. The BA (or the 800 ms timeout) retires them.
  */
 static void ssv6xxx_ng_ampdu_flush_tid_detach(struct ssv6xxx_ng_dev *d,
 					      struct ssv6xxx_ng_ampdu_tid *tid,
@@ -1990,14 +1949,14 @@ static void ssv6xxx_ng_ampdu_flush_tid_singles(struct ssv6xxx_ng_dev *d,
 }
 
 /* ------------------------------------------------------------------------ */
-/* TX entry point                                                           */
+/* TX entry point */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Vendor ssv6200_ampdu_tx_handler(). Returns 1 when the frame was taken over,
- * 0 when it must go out as a single MPDU instead (no station, no session,
- * legacy rate, non-contiguous sequence number) and -1 when the frame was
- * consumed by a failure (skb_padto() freed it).
+ * A-MPDU TX handler. Returns 1 when the frame was taken over, 0 when it must
+ * go out as a single MPDU instead (no station, no session, legacy rate,
+ * non-contiguous sequence number) and -1 when the frame was consumed by a
+ * failure (skb_padto() freed it).
  */
 int ssv6xxx_ng_ampdu_tx_handler(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 {
@@ -2040,8 +1999,7 @@ int ssv6xxx_ng_ampdu_tx_handler(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 	/*
 	 * mac80211 hands the TID down in sequence. A gap means something went
 	 * out unaggregated in between, which would leave a hole in the BA
-	 * window: flush the TID instead of putting a non-contiguous SSN on air
-	 * (the vendor refuses the frame for the same reason).
+	 * window: flush the TID instead of putting a non-contiguous SSN on air.
 	 *
 	 * last_seqno belongs to the TID state tx_start() and flush_tid_detach()
 	 * reset under d->ampdu_mutex, so compare and update it there: a lost
@@ -2080,8 +2038,7 @@ int ssv6xxx_ng_ampdu_tx_handler(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 	/*
 	 * Only HT data rates can carry an A-MPDU: ampdu_max_transmit_length[]
 	 * is 0 for every legacy index and the firmware would refuse the
-	 * aggregate. The vendor refuses through ssv6xxx_get_real_index() and
-	 * flushes the TID the same way.
+	 * aggregate. A legacy rate flushes the TID instead.
 	 */
 	skb_info->lowest_rate = fw_drate;
 	if (!(drate->flags & IEEE80211_TX_RC_MCS) ||
@@ -2132,15 +2089,12 @@ int ssv6xxx_ng_ampdu_tx_handler(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Single-MPDU firmware report                                              */
+/* Single-MPDU firmware report */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Vendor ssv6xxx_rc_hw_rate_update_check() throttle: one reported MPDU per
- * SSV6XXX_NG_RC_REPORT_INTERVAL_MS and station, hardware WSIDs only (the
- * vendor gate `tx_desc->wsid < SSV_RC_MAX_HARDWARE_SUPPORT` in
- * ssv6xxx_tx_rate_update(): only hardware WSIDs are reported by the
- * firmware).
+ * Report throttle: one reported MPDU per SSV6XXX_NG_RC_REPORT_INTERVAL_MS and
+ * station, hardware WSIDs only (the firmware reports nothing else).
  */
 bool ssv6xxx_ng_tx_report_wanted(struct ssv6xxx_ng_dev *d, u8 sta_idx,
 				 __le16 fc)
@@ -2149,12 +2103,10 @@ bool ssv6xxx_ng_tx_report_wanted(struct ssv6xxx_ng_dev *d, u8 sta_idx,
 	unsigned long period = msecs_to_jiffies(SSV6XXX_NG_RC_REPORT_INTERVAL_MS);
 
 	/*
-	 * Vendor gate, ssv6xxx_update_txinfo() (smac/dev.c:2194): the report
-	 * flag exists for the rate controller, so only data frames are ever
-	 * marked (the vendor's `is_data_qos(fc) || is_data(fc)` is just
-	 * is_data()). Management frames (auth/assoc, the association traffic)
-	 * are never reported by the firmware and marking them broke
-	 * association.
+	 * The report flag exists for the rate controller, so only data frames
+	 * are ever marked (`is_data_qos(fc) || is_data(fc)` is just is_data()).
+	 * Management frames (auth/assoc, the association traffic) are never
+	 * reported by the firmware and marking them broke association.
 	 */
 	if (!ieee80211_is_data(fc))
 		return false;
@@ -2176,15 +2128,12 @@ bool ssv6xxx_ng_tx_report_wanted(struct ssv6xxx_ng_dev *d, u8 sta_idx,
 }
 
 /*
- * Vendor SOC_EVT_RC_MPDU_REPORT consumer, REDUCED to diagnostics (perf-plan.md
- * item 1, revised): the vendor feeds this event to its RC PID (ssv_rc.c, not
- * ported) and completes the frame itself on the SDIO write
- * (_process_tx_done(), smac/dev.c:2116) - nothing is ever parked. An earlier
- * revision completed the parked frame here, which made the skb owned by the
- * report FIFO and the hardware queue at once and crashed in skb_dequeue()
- * writing to offset 0x4 on the next report (freed-skb-on-FIFO, 2025-06).
- * The event now only logs the firmware's view of the last marked MPDU; the
- * honest per-single feedback for minstrel_ht is tracked in todo.md.
+ * SOC_EVT_RC_MPDU_REPORT consumer, diagnostics only: the event logs the
+ * firmware's view of the last marked MPDU. The marked single MPDU is completed
+ * on its SDIO write like any other, so nothing is parked and nothing may be
+ * completed from here - that would give the skb two owners (the report FIFO and
+ * the hardware queue) and crash on the next report. minstrel_ht is fed from the
+ * driver's own tx status instead.
  */
 void ssv6xxx_ng_rc_mpdu_report(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 {
@@ -2216,33 +2165,14 @@ void ssv6xxx_ng_rc_mpdu_report(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 	}
 
 	/*
-	 * The firmware's view of the last report interval - interval counters,
-	 * not a single MPDU. Measured on hardware (2026-12, `ampdu=0` uplink):
-	 * over 48 reports in 2.385 s, `ampdu_len` == `ampdu_ack_len` 24..55,
-	 * `rates[0].count` 0..8 above them, one report every ~51 ms (the 40 ms
-	 * marking throttle plus scheduling) = 1798 MPDUs, 754 frames/s, ~10
-	 * Mbit/s at the 1662 B/frame the bus counters report for the same
-	 * session. When the traffic stops the same fields collapse to the
-	 * keepalive's 1-2 frames every 10 s.
+	 * The firmware's view of the last report interval - interval
+	 * counters, not a single MPDU: one report covers tens of MPDUs, so
+	 * `ampdu_len`, `ampdu_ack_len` and `rates[0].count` cannot be read as
+	 * one frame's attempts and acked count. They could not feed a rate
+	 * controller, which is why this event stays diagnostics.
 	 *
-	 * The vendor reads them as a per-MPDU sample and cannot arbitrate:
-	 * `ssv_rc.c:774-786` takes `rates[0].count` as attempts and
-	 * `ampdu_ack_len` as acked, `ssv_ht_rc.c:563-604` does `attempts +=
-	 * count * ampdu_len` but first overwrites `report_data->ampdu_len = 1`
-	 * (ssv_ht_rc.c:561) for a MPDU report. Under that arithmetic this
-	 * capture would be 48 frames in 2.4 s, i.e. 0.27 Mbit/s - two orders
-	 * of magnitude below what the bus measured. The firmware (V7.6.0,
-	 * 2017-11-06, newer than the 12978 build the vendor targets) changed
-	 * the semantics under the vendor's PID, which is one more reason this
-	 * driver feeds minstrel_ht from its own tx status and keeps the report
-	 * as diagnostics.
-	 *
-	 * `ack_signal` stays undecoded: no consumer in the tree reads it
-	 * (`report_data->ack_signal` appears only in the struct, and the
-	 * vendor's own tx_info->status.ack_signal is the hardcoded 100 at
-	 * smac/dev.c:2139), and its bytes are no dBm under any encoding - `2c
-	 * de` constant across sessions, third byte 0x24 under load and 0x06
-	 * idle, last byte 0.
+	 * `ack_signal` stays undecoded: no consumer in the tree reads it, and
+	 * its bytes are no dBm under any encoding.
 	 */
 	dev_dbg(d->dev, "ssv6xxx_ng: ampdu: RC report wsid %u (%pM): %u MPDUs, "
 		"%u acked, %u attempts at rate %d, ack_signal 0x%08x\n",
@@ -2255,10 +2185,12 @@ out:
 }
 
 /* ------------------------------------------------------------------------ */
-/* BA session (RX) and ampdu_action                                         */
+/* BA session (RX) and ampdu_action */
 /* ------------------------------------------------------------------------ */
 
-/* Vendor ssv6200_hw_set_rx_ba_session(). */
+/*
+ * Program the hardware's RX BA session for a TID, or drop it (ADR_BA_CTRL).
+ */
 static void ssv6xxx_ng_ampdu_set_rx_session(struct ssv6xxx_ng_dev *d, bool on,
 					    const u8 *ta, u16 tid, u16 ssn)
 {
@@ -2288,7 +2220,7 @@ void ssv6xxx_ng_ampdu_rx_ba_ctrl(struct ssv6xxx_ng_dev *d, bool on)
 		ssv6xxx_ng_ampdu_set_rx_session(d, false, NULL, 0, 0);
 }
 
-/* Vendor ssv6200_ampdu_hw_init(): let the hardware check the delimiter CRC. */
+/* Let the hardware check the delimiter CRC. */
 int ssv6xxx_ng_ampdu_hw_init(struct ssv6xxx_ng_dev *d)
 {
 	u32 val = 0;
@@ -2408,8 +2340,8 @@ static void ssv6xxx_ng_ampdu_tx_stop(struct ssv6xxx_ng_dev *d,
 
 	mutex_lock(&d->ampdu_mutex);
 	/*
-	 * Same invariant as ampdu_tx_start()/ampdu_tx_operation() (2025-12
-	 * audit, B3): the state transition happens under d->ampdu_mutex, so a
+	 * Same invariant as ampdu_tx_start()/ampdu_tx_operation(): the state
+	 * transition happens under d->ampdu_mutex, so a
 	 * concurrent BA walk / ampdu_sent() / drain never observes a torn
 	 * transition. The unlocked read above is only an early-out; re-checked
 	 * here.
@@ -2420,7 +2352,7 @@ static void ssv6xxx_ng_ampdu_tx_stop(struct ssv6xxx_ng_dev *d,
 	}
 	tid->state = SSV6XXX_NG_AMPDU_STATE_STOP;
 
-	/* Vendor _clear_mpdu_q(): pull the delimiter and complete the MPDU. */
+/* Pull the delimiter and complete the MPDU. */
 	while ((skb = skb_dequeue(&tid->ampdu_skb_tx_queue))) {
 		skb_pull(skb, SSV6XXX_NG_AMPDU_DELIM_LEN);
 		__skb_queue_tail(&release, skb);
@@ -2491,7 +2423,9 @@ static void ssv6xxx_ng_ampdu_tx_stop(struct ssv6xxx_ng_dev *d,
 	ssv6xxx_ng_tx_flow_control(d, d->tx.hw_txqid[tid->ac], false);
 }
 
-/* Vendor ssv6200_ampdu_action(). */
+/*
+ * mac80211 .ampdu_action(): start/stop TX aggregation and the RX BA session.
+ */
 int ssv6xxx_ng_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			    struct ieee80211_ampdu_params *params)
 {
@@ -2567,7 +2501,7 @@ int ssv6xxx_ng_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 			params->tid, sta->addr);
 		ssv6xxx_ng_ampdu_tx_start(d, tid);
 		/*
-		 * START_IMMEDIATE instead of the vendor's
+		 * START_IMMEDIATE instead of calling
 		 * ieee80211_start_tx_ba_cb_irqsafe(): same effect, no callback
 		 * race.
 		 */
@@ -2619,10 +2553,10 @@ int ssv6xxx_ng_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 }
 
 /* ------------------------------------------------------------------------ */
-/* Station / device life cycle                                              */
+/* Station / device life cycle */
 /* ------------------------------------------------------------------------ */
 
-/* Vendor ssv6200_ampdu_tx_add_sta(). */
+/* Prime a station slot's aggregation state (never leaves a NULL list head). */
 void ssv6xxx_ng_ampdu_sta_init(struct ssv6xxx_ng_dev *d,
 			       struct ssv6xxx_ng_sta *priv)
 {

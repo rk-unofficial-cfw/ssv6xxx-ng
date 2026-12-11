@@ -6,7 +6,7 @@
  * the channel-dependent IPD rows in ch_cfg_p (no LDO register row, that is Z
  * only).
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include "ops.h"

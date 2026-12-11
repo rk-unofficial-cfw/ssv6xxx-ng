@@ -1,12 +1,12 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 /*
- * ssv6xxx-ng - driver-local counterparts of the vendor's ssv_cfg.h / drv_comm.h
+ * ssv6xxx-ng - driver-local definitions for the structures the hardware
+ * sequences depend on
  *
- * The reference driver generates ssv_cfg.h and drv_comm.h from its .cfg files
- * and build flags. This driver has neither, so the small number of definitions
- * the hardware sequences depend on are spelled out here.
+ * There are no config-file generated headers here: the small number of
+ * definitions the hardware sequences need are spelled out in this file.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #ifndef _SSV6XXX_NG_LOCAL_DEFS_H_
@@ -26,15 +26,15 @@
 #define SSV6200_HW_CAP_AMPDU_TX		0x00000400
 #define SSV6200_HW_CAP_TDLS		0x00000800
 
-/* reference smac/dev.h: op modes. */
+/* Operation modes. */
 #define SSV6200_OPMODE_STA		0
 #define SSV6200_OPMODE_AP		1
 #define SSV6200_OPMODE_IBSS		2
 #define SSV6200_OPMODE_WDS		3
 
 /*
- * reference smac/drv_comm.h: the hardware security block the firmware expects
- * at the head of every WSID packet buffer, and the WSID PHY info area.
+ * The hardware security block the firmware expects at the head of every WSID
+ * packet buffer, and the WSID PHY info area.
  */
 #define SECURITY_KEY_LEN		32
 
@@ -60,11 +60,10 @@ struct ssv6xxx_hw_sec {
 } __packed;
 
 /*
- * reference smac/drv_comm.h: the cipher selectors programmed into
- * ADR_SCRT_SET (PAIR_SCRT_/GRP_SCRT_ fields) and the driver-side cipher ids
- * the set_key path maps mac80211 algorithms onto. Only the ciphers the
- * hardware decrypts in this driver are listed; WEP and SMS4 stay in
- * mac80211's software crypto (spec.md, hardware crypto).
+ * The cipher selectors programmed into ADR_SCRT_SET (PAIR_SCRT_/GRP_SCRT_
+ * fields) and the driver-side cipher ids the set_key path maps mac80211
+ * algorithms onto. Only the ciphers the hardware decrypts in this driver are
+ * listed; WEP and SMS4 stay in mac80211's software crypto (spec.md §5.8).
  */
 enum ssv6xxx_ng_cipher {
 	SSV_CIPHER_NONE,

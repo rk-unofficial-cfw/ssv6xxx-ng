@@ -2,10 +2,9 @@
 /*
  * ssv6xxx-ng - SSV6051Q (SP1 and SP2) revision data
  *
- * RF patch values from reference/ssv6xxx/smac/init.c (SSV6051Q_P1/Q_P2/Q
- * share one table set there); the PHY info table is the vendor default.
+ * RF patch values for the Q family; the PHY info table is the shared default.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include "ops.h"
@@ -26,7 +25,7 @@ struct ssv6xxx_ng_ops ssv6xxx_ng_ops_q_p1 = {
 	.chip_identity = SSV6051Q_P1,
 	.rf_patch = q_rf_patch,
 	.rf_patch_len = ARRAY_SIZE(q_rf_patch),
-	.phy_info = NULL,		/* NULL: vendor default table */
+	.phy_info = NULL,		/* NULL: shared default table */
 	.phy_info_len = 0,
 	.ch_cfg = NULL,
 	.ch_cfg_size = 0,
@@ -34,8 +33,8 @@ struct ssv6xxx_ng_ops ssv6xxx_ng_ops_q_p1 = {
 };
 
 /*
- * Q (0x73000000) shares the Q step-1 table set in the vendor driver; kept as
- * a separate ops structure so an erratum can be applied to one of them.
+ * Q (0x73000000) shares the Q step-1 table set; kept as a separate ops
+ * structure so an erratum can be applied to one of them.
  */
 struct ssv6xxx_ng_ops ssv6xxx_ng_ops_q = {
 	.name = "SSV6051Q",

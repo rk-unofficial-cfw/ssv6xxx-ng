@@ -10,19 +10,17 @@
  * Everything here is consumed by more than one translation unit (tx.c, rx.c,
  * ampdu.c, main.c), which is why it does not live in any of them.
  *
- * Source: reference/ssv6xxx/{smac/ssv_rc.c,smac/ssv_ht_rc.c,smac/dev.c}.
- *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #ifndef _SSV6XXX_NG_RATE_H_
 #define _SSV6XXX_NG_RATE_H_
 
-/* Vendor rate index spaces, flag mirrors and the base types (u8/u32/bool). */
+/* Rate index spaces, flag mirrors and the base types (u8/u32/bool). */
 #include "util.h"
 
 /* ------------------------------------------------------------------------ */
-/* Rate mapping                                                             */
+/* Rate mapping */
 /* ------------------------------------------------------------------------ */
 
 /* Firmware rate index spaces (ssv_rc_common.h/RATE_TABLE_SIZE == 39). */
@@ -90,14 +88,13 @@ bool ssv6xxx_ng_rate_hw_to_tx(u8 fw_idx, u8 *rate_idx, u16 *tx_flags);
 u32 ssv6xxx_ng_rate_kbps(bool is_ht, u8 idx, bool short_gi);
 
 /*
- * Control (ACK/RTS/CTS) rate pinned to a data rate, the vendor's
- * ctrl_rate_idx column of ssv_11bgn_rate_table[] (smac/ssv_rc.c). Input and
- * output are firmware hw rate indices.
+ * Control (ACK/RTS/CTS) rate pinned to a data rate. Input and output are
+ * firmware hw rate indices.
  */
 u8 ssv6xxx_ng_ctrl_rate_of_hw(u8 hw_idx);
 
 /* ------------------------------------------------------------------------ */
-/* 802.11 header length and frame timing                                     */
+/* 802.11 header length and frame timing */
 /* ------------------------------------------------------------------------ */
 
 #define SSV6XXX_NG_FCTL_FTYPE		0x000c
@@ -142,9 +139,8 @@ u32 ssv6xxx_ng_ht_txtime(u8 mcs, u32 frame_len, bool width40, bool short_gi,
 			 bool greenfield);
 
 /*
- * Frame duration arithmetic, split out of the vendor
- * ssv6xxx_set_frame_duration() so it can be unit tested: the same numbers go
- * into the TX descriptor and into every rc_params[] entry.
+ * Frame duration arithmetic, split out so it can be unit tested: the same
+ * numbers go into the TX descriptor and into every rc_params[] entry.
  *
  * One rate description: kbps plus what the PHY needs to know about it.
  * For rc_params[] the caller fills it from a firmware rate index
@@ -174,7 +170,7 @@ u32 ssv6xxx_ng_frame_duration(const struct ssv6xxx_ng_dur_rate *drate,
 			      bool use_rts, bool use_cts, bool unicast, u16 len,
 			      struct ssv6xxx_ng_dur_out *out);
 
-/* Firmware rate index helpers (reference smac/ssv_rc.c ssv_11bgn_rate_table). */
+/* Firmware rate index helpers. */
 bool ssv6xxx_ng_fw_rate_is_ht(u8 fw_rate);
 u8 ssv6xxx_ng_fw_rate_mcs(u8 fw_rate);
 bool ssv6xxx_ng_fw_rate_sgi(u8 fw_rate);

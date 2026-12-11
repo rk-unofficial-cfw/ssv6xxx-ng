@@ -8,7 +8,7 @@
  * block-ack session) is implemented in ampdu.c and gated by the `ampdu`
  * parameter.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include <linux/module.h>
@@ -24,7 +24,7 @@
 #include "sec.h"
 
 /* ------------------------------------------------------------------------ */
-/* Module parameters                                                        */
+/* Module parameters */
 /* ------------------------------------------------------------------------ */
 
 static char *firmware_name = "ssv6051-sw.bin";
@@ -82,21 +82,18 @@ MODULE_PARM_DESC(tx_gain_gn,
 	"Index into the 2.4 GHz TX gain table for 11g/n (0 = loudest row, ~0.5 dB quieter per step), 0 = chip default; can only reduce the level the regulatory target allows");
 
 /*
- * A-MPDU TX aggregation and the single RX BA session. Validated on hardware:
- * aggregates reach the air, the peer answers with BlockAcks and the BA window
- * drains without timeouts (see spec.md section 5.7). With 0 the driver is
+ * A-MPDU TX aggregation and the single RX BA session. With 0 the driver is
  * byte-for-byte the pre-A-MPDU behaviour: no aggregation capability, no BA
  * session in either direction, no delayed work.
  *
  * Note what that costs on a real network: the association's HT capabilities
  * still advertise A-MPDU (the flag is not part of the IE, mac80211 always sends
  * the configured ampdu_factor/density), so the AP keeps aggregating while this
- * end has no BA agreement and loses most subframes. Measured 2026-12 on an
- * RK322x: RX fell to ~1 Mbit/s in 128 KB bursts with whole seconds of no
- * progress, against tens of Mbit/s with ampdu=1. The parameter is therefore a
- * TX-side A/B knob, not a way to make RX faster on an aggregating AP; a real
- * "no aggregation" mode would have to give up 11n in the association
- * (todo.md).
+ * end has no BA agreement and loses most subframes: RX collapses from tens of
+ * Mbit/s to ~1 Mbit/s in 128 KB bursts with whole seconds of no progress. The
+ * parameter is therefore a TX-side A/B knob, not a way to make RX faster on an
+ * aggregating AP; a real "no aggregation" mode would have to give up 11n in the
+ * association.
  */
 static bool ampdu = true;
 module_param_named(ampdu, ampdu, bool, 0444);
@@ -123,39 +120,37 @@ MODULE_PARM_DESC(tx_gain_b,
 	"As tx_gain_gn, for 11b");
 
 /*
- * High-water mark of TX IDs in flight (ADR_TRX_ID_THRESHOLD, 8-bit field;
- * the vendor programs 63, the non-SSV6200_ECO branch of ssv6200.h). One HCI
- * drain round hands out at most this many frames, then waits for the firmware
- * to release the IDs (resource-low interrupt / rx kick): a higher value
- * pipelines more frames into the chip while the previous batch is still on
- * air, which is what caps the uplink throughput. Measured on hardware: 19
- * stalls TCP under loss.
+ * High-water mark of TX IDs in flight (ADR_TRX_ID_THRESHOLD, 8-bit field; 63 is
+ * the value the hardware expects). One HCI drain round hands out at most this
+ * many frames, then waits for the firmware to release the IDs (resource-low
+ * interrupt / rx kick): a higher value pipelines more frames into the chip
+ * while the previous batch is still on air, which is what caps the uplink
+ * throughput.
+ * 19 stalls TCP under loss.
  */
 static unsigned int tx_id_threshold = 63;
 module_param_named(tx_id_threshold, tx_id_threshold, uint, 0444);
 MODULE_PARM_DESC(tx_id_threshold,
-	"Max TX IDs in flight before the resource-low interrupt (1-127, default 63, vendor 63)");
+	"Max TX IDs in flight before the resource-low interrupt (1-127, default 63)");
 
 /*
- * Vendor ssmac/ampdu.c:1052 `volatile int max_aggr_num = 24` — a runtime
- * knob there (tunable via the debug interface), the per-TID agg_num_max and
- * the aggregation fill limit. The BA window is 64 slots, so with 24 MPDUs
- * per aggregate only 2.67 aggregates fit in flight: a third parked aggregate
- * waits for BA completions (the ba_win_full counter). Lowering it trades
- * per-aggregate overhead for window room and faster ACK turnaround. 24 is
- * the shipped vendor value; the hardware sweet spot is found by test.
+ * MPDUs per aggregate: the per-TID agg_num_max and the aggregation fill limit.
+ * The BA window is 64 slots, so with 24 MPDUs per aggregate only 2.67
+ * aggregates fit in flight: a third parked aggregate waits for BA completions
+ * (the ba_win_full counter). Lowering it trades per-aggregate overhead for
+ * window room and faster ACK turnaround. 24 is the default; the hardware sweet
+ * spot is found by test.
  */
 static unsigned int max_aggr_num = 24;
 module_param_named(max_aggr_num, max_aggr_num, uint, 0444);
 MODULE_PARM_DESC(max_aggr_num,
-	"Max MPDUs per TX A-MPDU (1-24, default 24, vendor 24); with the 64-slot BA window this caps how many aggregates can be in flight");
+	"Max MPDUs per TX A-MPDU (1-24, default 24); with the 64-slot BA window this caps how many aggregates can be in flight");
 
 /*
- * Page budget of a single HCI drain round. The 2025-11 bidir wedge showed the
- * firmware dying when the drain handed it 2-3 back-to-back ~16 KB aggregates
- * (63 pages each, half of the 126-page pool per aggregate): this caps what one
- * round may hand over, the remainder waits for the next RESOURCE_LOW/enqueue
- * kick. 0 = unlimited (vendor behaviour).
+ * Page budget of a single HCI drain round. The firmware dies when the drain
+ * hands it 2-3 back-to-back ~16 KB aggregates (63 pages each, half of the
+ * 126-page pool per aggregate): this caps what one round may hand over, the
+ * remainder waits for the next RESOURCE_LOW/enqueue kick. 0 = unlimited.
  */
 static unsigned int tx_burst_pages = 64;
 module_param_named(tx_burst_pages, tx_burst_pages, uint, 0444);
@@ -354,8 +349,8 @@ unsigned int ssv6xxx_ng_max_aggr_num(void)
 
 unsigned int ssv6xxx_ng_tx_burst_pages(void)
 {
-	/* 0 = unlimited (vendor behaviour); above the pool it would only
-	 * stall every round against the free_tx_page check. */
+	/* 0 = unlimited; above the pool it would only stall every
+		 * round against the free_tx_page check. */
 	if (tx_burst_pages > SSV6XXX_NG_PAGE_TX_THRESHOLD)
 		return SSV6XXX_NG_PAGE_TX_THRESHOLD;
 
@@ -363,7 +358,7 @@ unsigned int ssv6xxx_ng_tx_burst_pages(void)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Revision ops                                                             */
+/* Revision ops */
 /* ------------------------------------------------------------------------ */
 
 const struct ssv6xxx_ng_ops *ssv6xxx_ng_ops_by_identity(u32 chip_identity)
@@ -385,7 +380,7 @@ const struct ssv6xxx_ng_ops *ssv6xxx_ng_ops_by_identity(u32 chip_identity)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Band table                                                               */
+/* Band table */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -432,10 +427,8 @@ static const struct ieee80211_rate ssv6xxx_ng_rates_2ghz[] = {
 #define HT_CAP_RX_STBC_ONE_STREAM 0x1
 
 /*
- * Fill the static configuration init_hw() reads back. The vendor derives it in
- * ssv6xxx_read_configuration()/ssv6xxx_apply_cfg_file() while the card is
- * probed; here it comes from the module parameters, so it is ready as soon as
- * the ops are known.
+ * Fill the static configuration init_hw() reads back. It comes from the module
+ * parameters, so it is ready as soon as the ops are known.
  */
 void ssv6xxx_ng_config_init(struct ssv6xxx_ng_dev *d)
 {
@@ -460,7 +453,7 @@ void ssv6xxx_ng_config_init(struct ssv6xxx_ng_dev *d)
 	d->sh.cfg.wifi_tx_gain_level_b = ssv6xxx_ng_tx_gain_b();
 }
 
-/* = vendor ieee80211_register_hw() half of ssv6xxx_init_device() = */
+/* ieee80211_register_hw(): wiphy, bands, HT capability */
 int ssv6xxx_ng_mac80211_alloc(struct ssv6xxx_ng_dev *d)
 {
 	struct ieee80211_hw *hw = d->hw;
@@ -479,23 +472,22 @@ int ssv6xxx_ng_mac80211_alloc(struct ssv6xxx_ng_dev *d)
 	hw->max_rate_tries = SSV6XXX_NG_HW_MAX_RATE_TRIES;
 	hw->max_listen_interval = 1;
 	/*
-	 * Both the single-MPDU bookkeeping and the aggregate header live at
-	 * skb->head; they are never on the same skb, so the larger of the two
-	 * sets the headroom (vendor init.c does the same).
-	 */
+		 * Both the single-MPDU bookkeeping and the aggregate header live at
+		 * skb->head; they are never on the same skb, so the larger of the two
+		 * sets the headroom.
+		 */
 	hw->extra_tx_headroom = TXPB_OFFSET +
 		SSV6XXX_NG_TX_HEAD_MIN(sizeof(struct ssv6xxx_ng_skb_info),
 				       sizeof(struct ssv6xxx_ng_ampdu_hdr));
 	hw->sta_data_size = sizeof(struct ssv6xxx_ng_sta);
 	hw->vif_data_size = sizeof(struct ssv6xxx_ng_vif);
 	/*
-	 * RX aggregates are bounded by the hardware BA bitmap (ADR_BA_SB0/SB1,
-	 * 64 bits) and by mac80211's HT maximum (64, net/mac80211/rx.c warns
-	 * above it); the vendor clamps nothing (smac/dev.c takes params->buf_size
-	 * as-is). mac80211 sizes both the peer's aggregate and its software
-	 * reorder window from this (agg-rx.c:363), so any value below 64 is a
-	 * self-imposed throughput cap.
-	 */
+		 * RX aggregates are bounded by the hardware BA bitmap (ADR_BA_SB0/SB1,
+		 * 64 bits) and by mac80211's HT maximum (64, net/mac80211/rx.c warns
+		 * above it). mac80211 sizes both the peer's aggregate and its software
+		 * reorder window from this (agg-rx.c:363), so any value below 64 is a
+		 * self-imposed throughput cap.
+		 */
 	hw->max_rx_aggregation_subframes = SSV6XXX_NG_BA_WINDOW;
 	hw->max_tx_aggregation_subframes = 64;
 
@@ -606,7 +598,7 @@ void ssv6xxx_ng_mac80211_free(struct ssv6xxx_ng_dev *d)
 }
 
 /* ------------------------------------------------------------------------ */
-/* mac80211 operations                                                      */
+/* mac80211 operations */
 /* ------------------------------------------------------------------------ */
 
 /* Defined next to sta_add(); ->start() re-programs the surviving slots. */
@@ -703,26 +695,25 @@ static void ssv6xxx_ng_mac_teardown(struct ssv6xxx_ng_dev *d,
 	ssv6xxx_ng_tx_flush(d);
 
 	/*
-	 * The WSID packet buffers allocated by init_mac() are NOT released
-	 * here: ->start() runs init_mac() on every start (vendor
-	 * ssv6200_start()) and releases the previous set itself, so the
-	 * buffers stay valid for the interface that is still up, and
-	 * ADR_SCRT_SET / ADR_INFO_IDX_ADDR never point at IDs the allocator
-	 * has handed back. ->remove() releases the last set.
-	 *
-	 * Forget the vif this instance was running. ieee80211_reconfig() does NOT
-	 * call ->remove_interface() before calling ->add_interface() again, so
-	 * keeping d->vif here would make the re-add fail with -EOPNOTSUPP and
-	 * trip the WARN_ON in util.c:2012, taking the interface down after every
-	 * restart. Everything that read d->vif was cancelled above.
-	 */
+		 * The WSID packet buffers allocated by init_mac() are NOT released
+		 * here: ->start() runs init_mac() on every start and releases the
+		 * previous set itself, so the buffers stay valid for the interface that
+		 * is still up, and ADR_SCRT_SET / ADR_INFO_IDX_ADDR never point at IDs
+		 * the allocator has handed back. ->remove() releases the last set.
+		 *
+		 * Forget the vif this instance was running. ieee80211_reconfig() does NOT
+		 * call ->remove_interface() before calling ->add_interface() again, so
+		 * keeping d->vif here would make the re-add fail with -EOPNOTSUPP and
+		 * trip the WARN_ON in util.c, taking the interface down after every
+		 * restart. Everything that read d->vif was cancelled above.
+		 */
 	d->vif = NULL;
 	memset(d->bssid, 0, ETH_ALEN);
 	d->assoc = false;
 	d->aid = 0;
 }
 
-/* = vendor ssv6200_start() = */
+/* mac80211 ->start() */
 static int ssv6xxx_ng_start(struct ieee80211_hw *hw)
 {
 	struct ssv6xxx_ng_dev *d = hw->priv;
@@ -759,17 +750,17 @@ static int ssv6xxx_ng_start(struct ieee80211_hw *hw)
 		ssv6xxx_ng_mac_teardown(d, true);
 
 	/*
-	 * Vendor ssv6200_start() calls ssv6xxx_init_mac() on every start, and
-	 * so does this: the MAC soft reset, the WSID packet buffers, the PHY
-	 * info tables and the decision table are all re-established, in this
-	 * order, before the firmware is booted on top of that state.
-	 *
-	 * deinit_mac() first, unconditionally: it releases the buffer set the
-	 * previous instance allocated, and any partial set a failed init_mac()
-	 * left behind (init_mac() stores each allocation as it goes and
-	 * returns -ENOMEM mid-loop, so a retry without this would orphan the
-	 * pages the firmware allocator has already handed out).
-	 */
+		 * init_mac() runs on every start, so the MAC soft reset, the WSID
+		 * packet buffers, the PHY info tables and the decision table are all
+		 * re-established, in this order, before the firmware is booted on top of
+		 * that state.
+		 *
+		 * deinit_mac() first, unconditionally: it releases the buffer set the
+		 * previous instance allocated, and any partial set a failed init_mac()
+		 * left behind (init_mac() stores each allocation as it goes and
+		 * returns -ENOMEM mid-loop, so a retry without this would orphan the
+		 * pages the firmware allocator has already handed out).
+		 */
 	dev_dbg(d->dev, "ssv6xxx_ng: ifup: MAC init\n");
 	ssv6xxx_ng_deinit_mac(d);
 	ret = ssv6xxx_ng_init_mac(d);
@@ -801,9 +792,9 @@ static int ssv6xxx_ng_start(struct ieee80211_hw *hw)
 		goto out;
 
 	/*
-	 * The firmware is running: enable the PHY macro engine, which the
-	 * vendor leaves off until the version check passes.
-	 */
+		 * The firmware is running: enable the PHY macro engine, which stays off
+		 * until the version check passes.
+		 */
 	ret = ssv6xxx_ng_reg_set_bits(d, ADR_PHY_EN_1,
 				      (1 << RG_PHY_MD_EN_SFT),
 				      RG_PHY_MD_EN_MSK);
@@ -861,11 +852,10 @@ static int ssv6xxx_ng_start(struct ieee80211_hw *hw)
 	if (ret) {
 		d->started = false;
 		/*
-		 * Never reached the firmware stop path, so the MAC is in an
-		 * unknown state: the next ->start re-runs init_mac() from
-		 * scratch anyway, which is what the vendor's ->start does on
-		 * every call.
-		 */
+				 * Never reached the firmware stop path, so the MAC is in an
+				 * unknown state: the next ->start re-runs init_mac() from
+				 * scratch anyway.
+				 */
 		goto out;
 	}
 
@@ -914,7 +904,7 @@ out:
 	return ret;
 }
 
-/* = vendor ssv6200_stop() = */
+/* mac80211 ->stop() */
 static void ssv6xxx_ng_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct ssv6xxx_ng_dev *d = hw->priv;
@@ -1023,8 +1013,7 @@ static u64 ssv6xxx_ng_prepare_multicast(struct ieee80211_hw *hw,
 /*
  * The chip runs one fixed RX filter table (the decision table programmed by
  * init_mac()); no filter bit is wired to a register here, so what mac80211
- * asks for is acknowledged and otherwise ignored - same as the vendor, which
- * only clips the flag set.
+ * asks for is acknowledged and otherwise ignored.
  */
 #define SSV6XXX_NG_SUPPORTED_FILTERS \
 	(FIF_ALLMULTI | FIF_CONTROL | FIF_OTHER_BSS | FIF_BCN_PRBRESP_PROMISC)
@@ -1059,13 +1048,12 @@ static void ssv6xxx_ng_bss_info_changed(struct ieee80211_hw *hw,
 		ssv6xxx_ng_write_reg(d, ADR_BSSID_0,
 				     get_unaligned_le32(&d->bssid[0]));
 		/*
-		 * 16 bits, not 32: ADR_BSSID_1 carries BSSID[47:32] only
-		 * (GET_BSSID_47_32 masks 0x0000ffff). The vendor casts the
-		 * 6-byte address to u32 here and so reads two bytes past the
-		 * array and writes them into the reserved upper half; the low
-		 * half - the only part the MAC compares - is identical either
-		 * way, so use the width the field actually has.
-		 */
+				 * 16 bits, not 32: ADR_BSSID_1 carries BSSID[47:32] only
+				 * (GET_BSSID_47_32 masks 0x0000ffff). Casting the 6-byte address to
+				 * u32 would read two bytes past the array and write them into the
+				 * reserved upper half; the low half - the only part the MAC compares
+				 * - is identical either way, so use the width the field actually has.
+				 */
 		ssv6xxx_ng_write_reg(d, ADR_BSSID_1,
 				     get_unaligned_le16(&d->bssid[4]));
 		dev_dbg(d->dev, "ssv6xxx_ng: mac: BSSID %pM\n", d->bssid);
@@ -1141,7 +1129,7 @@ static void ssv6xxx_ng_sw_scan_start(struct ieee80211_hw *hw,
 	struct ssv6xxx_ng_dev *d = hw->priv;
 	u32 cca = 0, cca1 = 0;
 
-	/* Widen 11b CCA while scanning, as the vendor does. */
+	/* Widen 11b CCA while scanning. */
 	ssv6xxx_ng_read_reg(d, ADR_RX_11B_CCA_CONTROL, &cca);
 	ssv6xxx_ng_write_reg(d, ADR_RX_11B_CCA_CONTROL, 0x0);
 	ssv6xxx_ng_read_reg(d, ADR_RX_11B_CCA_1, &cca1);
@@ -1188,9 +1176,8 @@ static int ssv6xxx_ng_get_txpower(struct ieee80211_hw *hw,
 
 /*
  * Program a station slot's hardware WSID: address, enable, and the per-TID RX
- * sequence counters cleared, exactly as the vendor does in ssv6200_sta_add().
- * WSID 0 and 1 exist in hardware; WSIDs 2..7 are firmware-only and need no
- * register setup, so they are ignored here.
+ * sequence counters cleared. WSID 0 and 1 exist in hardware; WSIDs 2..7 are
+ * firmware-only and need no register setup, so they are ignored here.
  *
  * Called from sta_add() and again from ->start() after init_mac()'s MAC soft
  * reset cleared ADR_WSID0/1 for the slots that survived a restart.
@@ -1266,10 +1253,9 @@ static int ssv6xxx_ng_sta_add(struct ieee80211_hw *hw,
 	priv->hw_wsid = slot;
 
 	/*
-	 * Tell the firmware which side of the security engine this WSID is
-	 * on (vendor ssv6200_sta_add, FW_WSID_WATCH_LIST): software until a
-	 * key is installed, then sec.c promotes it to hardware.
-	 */
+		 * Tell the firmware which side of the security engine this WSID is on:
+		 * software until a key is installed, then sec.c promotes it to hardware.
+		 */
 	ssv6xxx_ng_sta_sec_add(d, priv);
 
 	dev_dbg(d->dev, "ssv6xxx_ng: mac: station %pM in slot %d (wsid %d)\n",
@@ -1322,11 +1308,8 @@ static int ssv6xxx_ng_sta_remove(struct ieee80211_hw *hw,
 	}
 
 	/*
-	 * Firmware watch list bookkeeping for the security engine; today a
-	 * no-op because this driver's station always occupies hardware WSID
-	 * 0, for which the register clear above is the whole teardown
-	 * (vendor ssv6200_sta_remove).
-	 */
+		 * Firmware watch list bookkeeping for the security engine.
+		 */
 	ssv6xxx_ng_sta_sec_remove(d, priv);
 
 	/*
@@ -1358,7 +1341,7 @@ static u64 ssv6xxx_ng_get_tsf(struct ieee80211_hw *hw,
 }
 
 /* ------------------------------------------------------------------------ */
-/* ieee80211_ops                                                            */
+/* ieee80211_ops */
 /* ------------------------------------------------------------------------ */
 
 const struct ieee80211_ops ssv6xxx_ng_ops_template = {
@@ -1391,7 +1374,7 @@ const struct ieee80211_ops ssv6xxx_ng_ops_template = {
 
 
 /* ------------------------------------------------------------------------ */
-/* Module                                                                   */
+/* Module */
 /* ------------------------------------------------------------------------ */
 
 static int __init ssv6xxx_ng_init(void)
@@ -1428,7 +1411,7 @@ static void __exit ssv6xxx_ng_exit(void)
 module_init(ssv6xxx_ng_init);
 module_exit(ssv6xxx_ng_exit);
 
-MODULE_AUTHOR("ssv6xxx-ng contributors");
+MODULE_AUTHOR("ilmich");
 MODULE_DESCRIPTION("SSV6051 SDIO WLAN driver (mac80211 soft-MAC, station mode)");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE("ssv6051-sw.bin");

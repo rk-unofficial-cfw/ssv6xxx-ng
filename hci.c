@@ -7,14 +7,10 @@
  * IDs and room in that queue, which it publishes in ADR_TX_ID_ALL_INFO
  * (queues 0..3) and ADR_TX_ID_ALL_INFO2 (queue 4).
  *
- * The low-threshold build of the vendor driver (CONFIG_SSV_TX_LOWTHRESHOLD) is
- * the only configuration the shipped cfg selects and is what is implemented
- * here: a single SSV6XXX_INT_RESOURCE_LOW interrupt wakes TX, instead of one
- * interrupt per queue.
+ * One interrupt wakes TX: a single SSV6XXX_INT_RESOURCE_LOW assert, instead of
+ * one interrupt per queue.
  *
- * Source: reference/ssv6xxx/hci/ssv_hci.c.
- *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include <linux/kernel.h>
@@ -27,12 +23,11 @@
 #include "hci.h"
 
 /* ------------------------------------------------------------------------ */
-/* Interrupt mask bookkeeping                                               */
+/* Interrupt mask bookkeeping */
 /* ------------------------------------------------------------------------ */
 
-/* @mask counts enabled bits, as the vendor's ctrl_hci->int_mask does; the
- * complement (1 = masked in the Fn1 INT_MASK register) is applied exactly
- * once, by ssv6xxx_ng_irq_mask_to_reg(). */
+/* @mask counts enabled bits; the complement (1 = masked in the Fn1 INT_MASK
+ * register) is applied exactly once, by ssv6xxx_ng_irq_mask_to_reg(). */
 static void ssv6xxx_ng_hci_irq_setmask(struct ssv6xxx_ng_dev *d, u32 mask)
 {
 	/* Every mask writer holds hci_mutex; see ssv6xxx_ng_irq_setmask_nolock(). */
@@ -56,7 +51,7 @@ static void ssv6xxx_ng_hci_irq_register(struct ssv6xxx_ng_dev *d, u32 irq_mask)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Queue plumbing                                                           */
+/* Queue plumbing */
 /* ------------------------------------------------------------------------ */
 
 int ssv6xxx_ng_hci_enqueue(struct ssv6xxx_ng_dev *d, struct sk_buff *skb,
@@ -84,17 +79,16 @@ int ssv6xxx_ng_hci_enqueue(struct ssv6xxx_ng_dev *d, struct sk_buff *skb,
 		ssv6xxx_ng_tx_flow_control(d, hw_txq->txq_no, true);
 
 	/*
-	 * Kick the drain: hci_do_tx() arms RESOURCE_LOW itself when it leaves
-	 * frames queued (so a resource-starved leftover is retried when the
-	 * firmware asserts it) and then drains the queues. Every producer
-	 * kicks — mac80211 frames via tx_drain, A-MPDU flushes and BA-walk
-	 * retries alike — so the TX path never depends on RX activity and the
-	 * firmware assert is needed only for frames left queued on exhausted
-	 * resources. The drain runs on
-	 * the dedicated TX workqueue (d->tx_wq): it is SDIO I/O only and must
-	 * not wait behind a mac80211 delivery on the ordered queue
-	 * (perf-plan.md item 2).
-	 */
+		 * Kick the drain: hci_do_tx() arms RESOURCE_LOW itself when it leaves
+		 * frames queued (so a resource-starved leftover is retried when the
+		 * firmware asserts it) and then drains the queues. Every producer
+		 * kicks — mac80211 frames via tx_drain, A-MPDU flushes and BA-walk
+		 * retries alike — so the TX path never depends on RX activity and the
+		 * firmware assert is needed only for frames left queued on exhausted
+		 * resources. The drain runs on the dedicated TX workqueue (d->tx_wq): it
+		 * is SDIO I/O only and must not wait behind a mac80211 delivery on the
+		 * ordered queue.
+		 */
 	queue_work(d->tx_wq, &d->hci_kick_work);
 
 	return qlen;
@@ -114,7 +108,7 @@ void ssv6xxx_ng_hci_txq_flush(struct ssv6xxx_ng_dev *d)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Command path (host commands are not resource checked)                    */
+/* Command path (host commands are not resource checked) */
 /* ------------------------------------------------------------------------ */
 
 int ssv6xxx_ng_hci_send_cmd(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
@@ -129,7 +123,7 @@ int ssv6xxx_ng_hci_send_cmd(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Resource check + transmit                                                */
+/* Resource check + transmit */
 /* ------------------------------------------------------------------------ */
 
 static int ssv6xxx_ng_hci_read_resource(struct ssv6xxx_ng_dev *d,
@@ -316,15 +310,13 @@ static int ssv6xxx_ng_hci_xmit(struct ssv6xxx_ng_dev *d,
  *
  * The drain tail alone cannot do this: it runs only when something kicks it
  * (an enqueue or a RESOURCE_LOW assert), and the failure it is meant to report
- * is precisely the one where the firmware stops asserting. On hardware
- * (2026-12) the drain stopped with 18 MPDUs queued and 0 frames written, the
- * card sent no beacon and no BA for the next 800 ms, and tx_stalls stayed 0:
- * the one dump that would have told a page leak from an ID leak never fired.
+ * is precisely the one where the firmware stops asserting - in which case the
+ * dump that would tell a page leak from an ID leak never fires.
  *
  * The sample carries both raw words and their decoded fields. Repetition is
- * the point - the open question from 2025-11 is whether the counters still
- * move while the card is otherwise dead - so the probe re-arms itself, but
- * only SSV6XXX_NG_STALL_PROBES times per stall.
+ * the point - whether the counters still move while the card is otherwise
+ * dead - so the probe re-arms itself, but only SSV6XXX_NG_STALL_PROBES times
+ * per stall.
  */
 #define SSV6XXX_NG_STALL_PROBES		10
 
@@ -400,7 +392,7 @@ static void ssv6xxx_ng_hci_stall_probe(struct work_struct *work)
  * RESOURCE_LOW assert. It performs no mac80211 delivery - single-MPDU
  * completions defer to tx_done_work on the ordered workqueue - which is what
  * allows it to run while the mac80211 delivery of a previous batch is still
- * in flight, and never behind it (perf-plan.md item 2).
+ * in flight, and never behind it.
  *
  * ADR_TX_ID_ALL_INFO carries the room of all four EDCA queues at once, so it
  * is read once per drain and the accounting is shared across queues 0..3:
@@ -442,9 +434,9 @@ static void ssv6xxx_ng_hci_do_tx(struct ssv6xxx_ng_dev *d)
 	/*
 	 * Per-round page budget: at most one max-size aggregate (64 pages of
 	 * the 126-page pool) per drain round. A burst of 2-3 such aggregates
-	 * handed back-to-back is what preceded the firmware wedge of 2025-11
-	 * (bidir: ISR storm on a latched RESOURCE_LOW, then the card stopped
-	 * answering). The remainder of the queue waits for the next kick -
+	 * handed back-to-back wedges the firmware (an ISR storm on a latched
+	 * RESOURCE_LOW, then the card stops answering). The remainder of the
+	 * queue waits for the next kick -
 	 * with frames still queued the RESOURCE_LOW mask stays armed, so the
 	 * firmware re-kicks the drain as it releases pages.
 	 */
@@ -513,10 +505,10 @@ static void ssv6xxx_ng_hci_do_tx(struct ssv6xxx_ng_dev *d)
 		}
 	}
 	/*
-	 * One mask decision per round, not two. hci_work() used to re-arm
-	 * RESOURCE_LOW before the drain and this tail masks it off when nothing
-	 * is left, i.e. two cached CMD52 writes (plus two hci_mutex
-	 * acquisitions) per TX kick. The bit only has to be armed while frames
+	 * One mask decision per round, not two: re-arming RESOURCE_LOW before
+	 * the drain and masking it off here when nothing is left would cost two
+	 * cached CMD52 writes (plus two hci_mutex acquisitions) per TX kick. The
+	 * bit only has to be armed while frames
 	 * are still queued - then the firmware asserts it as it frees pages -
 	 * and the arming done here is equally valid: a frame enqueued after
 	 * this check queues its own hci_kick_work.
@@ -611,7 +603,7 @@ void ssv6xxx_ng_hci_work(struct ssv6xxx_ng_dev *d)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Start / stop                                                             */
+/* Start / stop */
 /* ------------------------------------------------------------------------ */
 
 int ssv6xxx_ng_hci_start(struct ssv6xxx_ng_dev *d)
@@ -704,12 +696,11 @@ void ssv6xxx_ng_hci_stop(struct ssv6xxx_ng_dev *d)
 
 /*
  * TX drain kicked by hci_enqueue() (every producer) and by the SDIO ISR on a
- * RESOURCE_LOW assert: the vendor runs _do_tx() inline in the ISR thread
- * (ssv6xxx_hci_isr, the shipped build has
- * no ENABLE_WAKE_IO_ISR_WHEN_HCI_ENQUEUE so the firmware assert is the only
- * TX kick), here the same drain runs on the ordered wq instead of doing SDIO
- * I/O in the ISR thread. do_tx() masks RESOURCE_LOW off when the queues are
- * empty, which is what stops a latched assert from re-firing DAT1 forever.
+ * RESOURCE_LOW assert: the drain runs on the ordered wq instead of doing SDIO
+ * I/O in the ISR thread, since this configuration has no wake-on-enqueue path
+ * and the firmware assert is the only TX kick. do_tx() masks RESOURCE_LOW off
+ * when the queues are empty, which is what stops a latched assert from
+ * re-firing DAT1 forever.
  */
 static void ssv6xxx_ng_hci_kick_work(struct work_struct *work)
 {

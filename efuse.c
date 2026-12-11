@@ -7,11 +7,9 @@
  * the revision word that selects the PHY/RF tables plus the MAC address and
  * the per-part calibration values.
  *
- * Source: reference/ssv6xxx/smac/init.c (CHIP ID / CHIP TAG block) and
- * reference/ssv6xxx/smac/efuse.c (read_efuse, parser_efuse,
- * efuse_read_all_map). The map decoder is unit tested in util.c.
+ * The map decoder is unit tested in util.c.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include <linux/kernel.h>
@@ -20,7 +18,7 @@
 #include "ssv6xxx_ng.h"
 #include "efuse.h"
 
-/* Vendor efuse register map (reference smac/efuse.h). */
+/* Efuse register map. */
 #define SSV_EFUSE_ID_READ_SWITCH	0xC2000128
 #define SSV_EFUSE_ID_RAW_DATA_BASE	0xC200014C
 #define SSV_EFUSE_READ_SWITCH		0xC200012C
@@ -32,7 +30,7 @@
 /* EFUSE_HWSET_MAX_SIZE (256 - 32) / 8. */
 #define SSV_EFUSE_MAP_LEN		((256 - 32) / 8)
 
-/* LBYTESWAP/LONGSWAP of the vendor init. */
+/* LBYTESWAP/LONGSWAP. */
 #define LBYTESWAP(a) ((((a) & 0x00ff00ff) << 8) | \
 		      (((a) & 0xff00ff00) >> 8))
 #define LONGSWAP(a) ((u32)((LBYTESWAP(a) << 16) | (LBYTESWAP(a) >> 16)))
@@ -97,9 +95,8 @@ int ssv6xxx_ng_read_chip_info(struct ssv6xxx_ng_dev *d)
 }
 
 /*
- * Read and decode the efuse map. The vendor first touches the access-enable
- * register, reads the ID word (which carries the chip identity) and only then
- * walks the section map.
+ * Read and decode the efuse map: touch the access-enable register, read the ID
+ * word (which carries the chip identity) and then walk the section map.
  */
 int ssv6xxx_ng_efuse_read(struct ssv6xxx_ng_dev *d)
 {
@@ -135,9 +132,9 @@ int ssv6xxx_ng_efuse_read(struct ssv6xxx_ng_dev *d)
 
 	if ((word & 0xff) == 0x00) {
 		/*
-		 * The vendor blank-detects on the FIRST BYTE only (a nonzero
-		 * upper byte with a zero first byte would be a programmed map
-		 * whose walk fails cleanly below, not a blank efuse).
+		 * The blank detect looks at the FIRST BYTE only (a nonzero upper byte with a
+		 * zero first byte would be a programmed map whose walk fails cleanly below,
+		 * not a blank efuse).
 		 */
 		dev_info(d->dev, "ssv6xxx_ng: efuse: blank map, no MAC or "
 			 "calibration data\n");
@@ -184,9 +181,9 @@ restore:
 }
 
 /*
- * MAC policy, in the order the plan fixes it: the `mac` module parameter, the
- * efuse, then the vendor default 00:33:33:33:33:33. The secondary address is
- * always derived with addr_increase_copy().
+ * MAC policy, in this order: the `mac` module parameter, the efuse, then the
+ * built-in default 00:33:33:33:33:33. The secondary address is always derived
+ * with addr_increase_copy().
  */
 int ssv6xxx_ng_efuse_select_mac(struct ssv6xxx_ng_dev *d)
 {

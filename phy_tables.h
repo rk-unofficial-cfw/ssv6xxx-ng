@@ -6,7 +6,7 @@
  * come verbatim from regs/ssv6200_configuration.h and are defined once, in
  * phy_tables.c, so init_hw() can patch the writable copies.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #ifndef _SSV6XXX_NG_PHY_TABLES_H_
@@ -23,7 +23,7 @@
 #define SET_PHY_L_LENGTH(_l_ba, _l_rts, _l_cts_ack) \
 	((u32)((_l_ba) << 12 | (_l_rts) << 6 | (_l_cts_ack)))
 
-/* The vendor generated tables, defined (writable) in phy_tables.c. */
+/* The generated register tables, defined (writable) in phy_tables.c. */
 extern ssv_cabrio_reg phy_setting[];
 extern ssv_cabrio_reg asic_rf_setting[];
 extern const u32 wifi_tx_gain[];

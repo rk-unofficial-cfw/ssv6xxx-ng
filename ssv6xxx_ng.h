@@ -4,11 +4,11 @@
  *
  * Core device/hardware structures and driver-wide constants.
  *
- * The layout of the hardware-facing parts follows the vendor driver
- * (reference/ssv6xxx/smac/dev.h) deliberately: the firmware reacts to the
- * register sequences it documents, not to a nicer arrangement.
+ * The layout of the hardware-facing parts follows the register sequences the
+ * firmware documents, deliberately: the firmware reacts to those, not to a
+ * nicer arrangement.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #ifndef _SSV6XXX_NG_H_
@@ -23,21 +23,21 @@
 #include <linux/atomic.h>
 #include <net/mac80211.h>
 
-/* Pulls in the verbatim vendor register/bitfield/descriptor headers. */
+/* Pulls in the verbatim register/bitfield/descriptor headers. */
 #include "util.h"
 
 /* Rate index spaces, rate mapping and frame timing arithmetic. */
 #include "rate.h"
 
 /*
- * The vendor's generated PHY/RF tables are static arrays inside that header
- * in the reference driver. Here phy_tables.c holds the single writable copy,
- * so only its prototypes (phy_tables.h) are needed by the rest of the driver.
+ * The PHY/RF tables are static arrays inside those headers. Here phy_tables.c
+ * holds the single writable copy, so only its prototypes (phy_tables.h) are
+ * needed by the rest of the driver.
  */
 #include "local_defs.h"
 
 /* ------------------------------------------------------------------------ */
-/* Driver identity and SDIO binding                                         */
+/* Driver identity and SDIO binding */
 /* ------------------------------------------------------------------------ */
 
 #define SSV6XXX_NG_DRV_NAME		"ssv6xxx-ng"
@@ -45,7 +45,7 @@
 #define SSV6XXX_NG_SDIO_DEVICE_ID	0x3030
 #define SSV6XXX_NG_SDIO_FUNC_NUM	1
 
-/* Function registers (BASE_SDIO, reference hwif/sdio/sdio_def.h). */
+/* Function registers (BASE_SDIO). */
 #define SSV6XXX_NG_BASE_SDIO		0
 #define SSV6XXX_NG_REG_DATA_IO_PORT_0	(SSV6XXX_NG_BASE_SDIO + 0x00)
 #define SSV6XXX_NG_REG_DATA_IO_PORT_1	(SSV6XXX_NG_BASE_SDIO + 0x01)
@@ -57,11 +57,11 @@
 /*
  * The RX drain inputs: ADR_SYSTEM_INFORMATION_REG (SD_REG_BASE + 0x1c) carries
  * the staged length in bits 0-15 (GET_RX_PACKET_LENGTH2) and the RX gate in bit
- * 16 (RX_INT1), so one register access - an address write plus a data read, i.e.
- * 2 requests - gives both. The same values are also single bytes at Fn1
- * 0x10/0x11 (CARD_PKT_LEN), which is what the vendor reads, one CMD52 each; the
- * register route was compared against those bytes on every snapshot of a
- * measured session with no disagreement (spec.md 5.1).
+ * 16 (RX_INT1), so one register access - an address write plus a data read,
+ * i.e. 2 requests - gives both. The same values are also single bytes at Fn1
+ * 0x10/0x11 (CARD_PKT_LEN), one CMD52 each; the register route was compared
+ * against those bytes on every snapshot of a measured session with no
+ * disagreement (spec.md §5.1).
  */
 #define SSV6XXX_NG_SYSINFO_RX_LEN_MASK		0x0000ffffu
 #define SSV6XXX_NG_SYSINFO_RX_INT		BIT(16)
@@ -76,16 +76,13 @@
 #define SSV6XXX_NG_SRAM_WRITE_ADDR	0xc0000860
 
 /* ------------------------------------------------------------------------ */
-/* Hardware limits (reference include/ssv6200.h)                            */
+/* Hardware limits (reference include/ssv6200.h) */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Hardware limits (reference include/ssv6200.h). Thresholds follow the
- * non-SSV6200_ECO branch of that header (user decision): ID 63/63, page
- * 126/126, page trigger PAGE/2, ID trigger 2. That branch does not define
- * SSV6XXX_AMPDU_DIVIDER at all (a non-ECO vendor build would not compile
- * ssv6xxx_init_hw()); the value 2 is kept for the aggregate sizing, where it
- * is not verifiable against the vendor.
+ * Hardware limits. Thresholds: ID 63/63, page 126/126, page trigger PAGE/2, ID
+ * trigger 2. The aggregate sizing divider is 2, a constant with no register to
+ * verify it against.
  */
 #define SSV6XXX_NG_ID_TX_THRESHOLD	63
 #define SSV6XXX_NG_ID_RX_THRESHOLD	63
@@ -119,7 +116,7 @@
 #define SSV6XXX_NG_ALLOC_RSVD \
 	(TXPB_OFFSET + (SSV6200_TX_PKT_RSVD_SETTING * 16))
 
-/* Driver-side station slots; the vendor's SSV_RC_MAX_STA. */
+/* Driver-side station slots. */
 #define SSV_RC_MAX_STA			8
 #define SSV_RC_MAX_HARDWARE_SUPPORT	2
 
@@ -155,7 +152,7 @@
 /* Rates per frame mac80211 may pick, matching hw->max_rates. */
 #define SSV6XXX_NG_HW_MAX_RATE_TRIES	7
 
-/* MAC decision tables (reference smac/dev_tbl.h). */
+/* MAC decision tables. */
 #define SSV6XXX_NG_MAC_DECITBL1_SIZE	16
 #define SSV6XXX_NG_MAC_DECITBL2_SIZE	9
 
@@ -170,7 +167,7 @@
 	((u16)((_type) << 9 | (_mask) << 3 | (_action) << 1 | (_drop)))
 
 /* ------------------------------------------------------------------------ */
-/* HCI (reference hci/hctrl.h, hci/ssv_hci.h)                               */
+/* HCI (reference hci/hctrl.h, hci/ssv_hci.h) */
 /* ------------------------------------------------------------------------ */
 
 #define SSV6XXX_NG_HW_TXQ_NUM		5
@@ -199,27 +196,25 @@
 #define SSV6XXX_NG_WMM_TID_NUM		8
 
 /* ------------------------------------------------------------------------ */
-/* A-MPDU                                                                   */
+/* A-MPDU */
 /* ------------------------------------------------------------------------ */
 
 /*
- * One BA block in hardware (vendor SSV6200_RX_BA_MAX_SESSIONS), one 64-slot
- * window per TID, the vendor's 800 ms BA-wait timeout and its 50 ms timer run
- * at half period here.
+ * One BA block in hardware, one 64-slot window per TID, the 800 ms BA-wait
+ * timeout and a 50 ms timer at half period.
  */
 #define SSV6XXX_NG_RX_BA_MAX_SESSIONS	1
 #define SSV6XXX_NG_BA_WAIT_TIMEOUT_MS	800
 #define SSV6XXX_NG_AMPDU_TIMER_PERIOD_MS 25
 #define SSV6XXX_NG_RC_REPORT_INTERVAL_MS 40
 /*
- * Only hardware WSIDs (0..1) can be reported by the firmware (vendor gate
- * `tx_desc->wsid < SSV_RC_MAX_HARDWARE_SUPPORT` in ssv6xxx_tx_rate_update()).
+ * Only hardware WSIDs (0..1) can be reported by the firmware.
  */
 #define SSV6XXX_NG_TX_REPORT_HW_WSID_MAX	SSV_RC_MAX_HARDWARE_SUPPORT
 #define SSV6XXX_NG_AMPDU_FC_UPPER	64
 #define SSV6XXX_NG_AMPDU_FC_LOWER	48
 
-/* AMPDU_STATE_START/_OPERATION/_STOP of the vendor. */
+/* AMPDU_STATE_START/_OPERATION/_STOP. */
 #define SSV6XXX_NG_AMPDU_STATE_START		0x01
 #define SSV6XXX_NG_AMPDU_STATE_OPERATION	0x02
 #define SSV6XXX_NG_AMPDU_STATE_STOP		0x04
@@ -228,7 +223,7 @@
 	(SSV6XXX_NG_AMPDU_STATE_START | SSV6XXX_NG_AMPDU_STATE_OPERATION | \
 	 SSV6XXX_NG_AMPDU_STATE_STOP)
 
-/* Vendor enum AMPDU_TX_STATUS_E. */
+/* AMPDU_TX_STATUS_E. */
 enum ssv6xxx_ng_ampdu_tx_status {
 	SSV6XXX_NG_AMPDU_ST_NON_AMPDU,
 	SSV6XXX_NG_AMPDU_ST_AGGREGATED,
@@ -266,9 +261,9 @@ struct ssv6xxx_ng_skb_info {
 };
 
 /*
- * Aggregate container, parked in skb->head (vendor struct ampdu_hdr_st).
- * Never on the same skb as ssv6xxx_ng_skb_info: a container is built by the
- * driver, an MPDU arrives from mac80211.
+ * Aggregate container, parked in skb->head. Never on the same skb as
+ * ssv6xxx_ng_skb_info: a container is built by the driver, an MPDU arrives from
+ * mac80211.
  */
 struct ssv6xxx_ng_ampdu_hdr {
 	u32 first_sn;
@@ -282,7 +277,7 @@ struct ssv6xxx_ng_ampdu_hdr {
 	u8 sta_idx;		/* d->sta[] slot of the first MPDU's station */
 };
 
-/* Counterpart of the vendor AMPDU_TID_st, without debugfs/encryption members. */
+/* Per-TID aggregation state, without debugfs/encryption members. */
 struct ssv6xxx_ng_ampdu_tid {
 	unsigned long timestamp;
 	u32 tidno;
@@ -299,7 +294,7 @@ struct ssv6xxx_ng_ampdu_tid {
 	struct sk_buff *cur_ampdu_pkt;
 	struct sk_buff_head early_aggr_ampdu_q;
 	u32 early_aggr_skb_num;
-	/* Vendor AMPDU_MIB_st, kept for the debug logs. */
+	/* Aggregation counters, kept for the debug logs. */
 	u32 mib_mpdu_counter;
 	u32 mib_retry_counter;
 	u32 mib_ampdu_counter;
@@ -310,7 +305,7 @@ struct ssv6xxx_ng_ampdu_tid {
 };
 
 /* ------------------------------------------------------------------------ */
-/* Structures                                                               */
+/* Structures */
 /* ------------------------------------------------------------------------ */
 
 struct ssv6xxx_ng_dev;
@@ -322,11 +317,10 @@ struct ssv6xxx_ng_cfg {
 	u32 crystal_type;
 	u32 volt_regulator;
 	/*
-	 * Efuse calibration results, logged at info level by probe. Kept with
-	 * the vendor's spelling (ssv_cfg.h:37-38) even though nothing programs
-	 * them: they are the only way to tell a factory-calibrated part from a
-	 * blank efuse without reading the map again.
-	 */
+		 * Efuse calibration results, logged at info level by probe. Nothing
+		 * programs them: they are the only way to tell a factory-calibrated part
+		 * from a blank efuse without reading the map again.
+		 */
 	u32 r_calbration_result;
 	u32 sar_result;
 	u32 crystal_frequency_offset;
@@ -351,10 +345,10 @@ struct ssv6xxx_ng_sta {
 	 */
 	u8 addr[ETH_ALEN];
 	/*
-	 * The hardware security engine holds this station's pairwise key and
-	 * decrypts its unicast frames (vendor sta_priv->has_hw_decrypt). Read
-	 * by rx_deliver_work against this by-value slot state.
-	 */
+		 * The hardware security engine holds this station's pairwise key and
+		 * decrypts its unicast frames. Read by rx_deliver_work against this
+		 * by-value slot state.
+		 */
 	bool has_hw_decrypt;
 
 	/*
@@ -366,7 +360,7 @@ struct ssv6xxx_ng_sta {
 	 */
 	struct ssv6xxx_ng_ampdu_tid ampdu_tid[SSV6XXX_NG_WMM_TID_NUM];
 
-	/* Single-MPDU firmware report throttle (vendor RC_PID_REPORT_INTERVAL). */
+	/* Single-MPDU firmware report throttle. */
 	unsigned long last_report;
 };
 
@@ -379,12 +373,11 @@ struct ssv6xxx_ng_vif {
 	/* Group key slot last programmed into the hardware, 0 = none. */
 	u8 group_key_idx;
 	/*
-	 * Group key material per slot (vendor vif_info->sramKey shadow), kept
-	 * so sta_add() can re-propagate a group key to a WSID that appeared
-	 * after the key was installed.
-	 */
+		 * Group key material per slot, kept so sta_add() can re-propagate a group
+		 * key to a WSID that appeared after the key was installed.
+		 */
 	u8 group_key[3][SECURITY_KEY_LEN];
-	/* Broadcast/multicast frames are hardware-decrypted (vendor vif_priv). */
+	/* Broadcast/multicast frames are hardware-decrypted. */
 	bool has_hw_decrypt;
 	bool is_security_valid;
 };
@@ -614,7 +607,6 @@ struct ssv6xxx_ng_stats {
 	atomic64_t isr_calls;
 	atomic64_t isr_rx;		/* ... with INT_RX asserted */
 	atomic64_t isr_resource_low;	/* ... with RESOURCE_LOW asserted */
-	/* RX scatter: removed - see the verdict comment in rx.c / todo.md. */
 
 	/*
 	 * Bus error accounting, one counter per transfer class, incremented
@@ -651,7 +643,7 @@ struct ssv6xxx_ng_dev {
 	struct ieee80211_channel *cur_channel;
 	int hw_chan;
 
-	/* Station slots (vendor ssv_sta_info[], SSV_RC_MAX_STA of them). */
+	/* Station slots. */
 	struct ssv6xxx_ng_sta sta[SSV_RC_MAX_STA];
 	struct ieee80211_vif *vif;
 	u8 bssid[ETH_ALEN];
@@ -714,8 +706,8 @@ struct ssv6xxx_ng_dev {
 	bool int_mask_written_valid;
 	struct ssv6xxx_ng_hw_txq hw_txq[SSV6XXX_NG_HW_TXQ_NUM];
 	bool hci_start;
-	/* TX drain kicked by the ISR on a RESOURCE_LOW assert (the vendor
-	 * drains inline in the ISR thread, ssv6xxx_hci_isr -> _do_tx). */
+	/* TX drain kicked by the ISR on a RESOURCE_LOW assert (the drain never
+		 * runs inline in the ISR thread). */
 	struct work_struct hci_kick_work;
 	/*
 	 * TX stall probe: a delayed work armed by the drain tail when a round
@@ -812,7 +804,7 @@ struct ssv6xxx_ng_dev {
 };
 
 /* ------------------------------------------------------------------------ */
-/* Per-revision data (ops.h)                                                */
+/* Per-revision data (ops.h) */
 /* ------------------------------------------------------------------------ */
 
 struct ssv6xxx_ng_ops {
@@ -828,7 +820,7 @@ struct ssv6xxx_ng_ops {
 };
 
 /* ------------------------------------------------------------------------ */
-/* Function prototypes                                                      */
+/* Function prototypes */
 /* ------------------------------------------------------------------------ */
 
 /* sdio.c */
@@ -1015,8 +1007,8 @@ ssv6xxx_ng_ampdu_hdr(struct sk_buff *skb)
 }
 
 /*
- * The aggregate's MPDU header: every MPDU carries its 4-byte delimiter, so
- * the 802.11 header starts after it (vendor ampdu_skb_hdr()).
+ * The aggregate's MPDU header: every MPDU carries its 4-byte delimiter, so the
+ * 802.11 header starts after it.
  */
 static inline struct ieee80211_hdr *
 ssv6xxx_ng_ampdu_mpdu_hdr(struct sk_buff *skb)

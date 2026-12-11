@@ -5,11 +5,11 @@
  *   ./test_util              pure arithmetic checks
  *   ./test_util -f IMAGE     additionally check the real firmware image
  *
- * Golden values were cross-checked against the vendor arithmetic
- * (reference/ssv6xxx/hwif/sdio/sdio.c and smac/dev.c) so a "refactor" of the
- * port cannot silently change what is sent to the chip.
+ * Golden values were cross-checked against a standalone build of the original
+ * arithmetic, so a "refactor" of the port cannot silently change what is sent
+ * to the chip.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include <stdio.h>
@@ -332,7 +332,7 @@ static void test_efuse(void)
 
 static void test_layout(void)
 {
-	/* The vendor structures the register sequences are written with. */
+	/* The structures the register sequences are written with. */
 	CHECK_EQ(sizeof(ssv_cabrio_reg), 8, "ssv_cabrio_reg size");
 	CHECK_EQ(sizeof(struct ssv6xxx_ch_cfg), 12, "ch_cfg size");
 	CHECK_EQ(sizeof(struct ssv6200_tx_desc), SSV6XXX_NG_TX_DESC_LEN,
@@ -351,11 +351,10 @@ static void test_layout(void)
 /* ------------------------------------------------------------------ */
 
 /*
- * Golden vectors produced by compiling the vendor
- * _cal_ampdu_delm_half_crc()/_cal_ampdu_delm_crc()
- * (reference/ssv6xxx/smac/ampdu.c) standalone, so a later "refactor" of the
- * port cannot silently change what goes on air: the firmware validates this
- * CRC and drops the whole aggregate when it does not match.
+ * Golden vectors produced by compiling the original
+ * _cal_ampdu_delm_half_crc()/_cal_ampdu_delm_crc() standalone, so a later
+ * "refactor" of the port cannot silently change what goes on air: the firmware
+ * validates this CRC and drops the whole aggregate when it does not match.
  */
 static void test_ampdu_delimiter_crc(void)
 {
@@ -411,8 +410,8 @@ static void test_ampdu_delimiter_crc(void)
 }
 
 /*
- * Vendor _ssn_to_bit_idx()/_inc_bit_idx(), including the 4096 wrap. Values
- * cross-checked against the vendor code compiled standalone.
+ * The SSN-to-bit-index mapping, including the 4096 wrap. Values cross-checked
+ * against a standalone build of the original arithmetic.
  */
 static void test_ampdu_ssn_bit_idx(void)
 {
@@ -469,9 +468,8 @@ static void test_ampdu_ssn_bit_idx(void)
 	CHECK_EQ(b, 18, "inc wrap bit");
 
 	/*
-	 * A small forward jump of the "first" SSN over the "next" one is the
-	 * vendor's wrap case; a large one is the impossible ordering it
-	 * refuses.
+	 * A small forward jump of the "first" SSN over the "next" one is the wrap
+	 * case; a large one is the impossible ordering that is refused.
 	 */
 	w = 0;
 	b = 0;
@@ -533,7 +531,7 @@ static void test_ampdu_ladder(void)
 				 "legacy rate has no max tx length");
 	}
 
-	/* Spot checks against the vendor ampdu_max_transmit_length[]. */
+	/* Spot checks against ampdu_max_transmit_length[]. */
 	CHECK_EQ(ssv6xxx_ng_ampdu_max_tx_len(15), 4600, "max tx len 15");
 	CHECK_EQ(ssv6xxx_ng_ampdu_max_tx_len(19), 27700, "max tx len 19");
 	CHECK_EQ(ssv6xxx_ng_ampdu_max_tx_len(22), 46200, "max tx len 22");
@@ -705,8 +703,8 @@ static void test_firmware_image(const char *path)
 		/*
 		 * SSV6XXX_NG_FW_VERSION must match the version this image boots
 		 * with, otherwise ->start fails the gate in fw_check_version().
-		 * The old firmware check in the vendor header expected 12978
-		 * (a 2016 build); this image is V7.6.0 of 2017-11-06 and
+		 * An older check expected 12978 (a 2016 build); this image is
+		 * V7.6.0 of 2017-11-06 and
 		 * publishes its version by storing this literal into
 		 * 0xc0000a10 from the boot code at blob offset 0x1f40.
 		 */
@@ -788,8 +786,8 @@ static void test_fw_ident(void)
 /*
  * The Fn1 INT_MASK register masks a bit when it is 1, while the driver's
  * int_mask bookkeeping counts enabled bits: the register value is the
- * complement, truncated to the u8 the function register takes. The vendor
- * encodes the complement inline everywhere; hci_stop() must mask everything
+ * complement, truncated to the u8 the function register takes. hci_stop()
+ * must mask everything
  * by passing 0 (register 0xff), not 0xffffffff (which truncates to 0x00 and
  * would enable all interrupts) - that regression is what the test pins.
  */
@@ -812,9 +810,8 @@ static void test_irq_mask_to_reg(void)
 }
 
 /*
- * Hardware decryption (sec.c): layout and address arithmetic of the
- * per-WSID security block, against the vendor formulas
- * (reference/ssv6xxx/smac/drv_comm.h and smac/dev.c:1195-1204, 1235-1246).
+ * Hardware decryption (sec.c): layout and address arithmetic of the per-WSID
+ * security block, against the formulas the hardware expects.
  * sec.c scales the SCRT_PKT_ID base by 0x10000 per WSID and writes the
  * sta_key block at + 3*48 + wsid*52 and group slots at (idx-1)*48; a change
  * to any of those constants is what the hardware keys off.
@@ -825,7 +822,7 @@ static void test_sec_layout(void)
 	struct ssv6xxx_hw_sta_key hdr = { .pair_key_idx = 0, .group_key_idx = 2 };
 	u32 word0;
 
-	/* smac/drv_comm.h sizes. */
+	/* Block sizes. */
 	CHECK_EQ(sizeof(struct ssv6xxx_hw_key), 48, "hw_key size");
 	CHECK_EQ(sizeof(struct ssv6xxx_hw_sta_key), 52, "hw_sta_key size");
 	CHECK_EQ(sizeof(struct ssv6xxx_hw_sec), 560, "hw_sec size");

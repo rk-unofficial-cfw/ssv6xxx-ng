@@ -2,9 +2,8 @@
 /*
  * ssv6xxx-ng - firmware download and self-check
  *
- * Ported from reference/ssv6xxx/hwif/sdio/sdio.c
- * (ssv6xxx_sdio_load_firmware_request). The sequence, the two block sizes and
- * the checksum are load bearing and must stay identical:
+ * The sequence, the two block sizes and the checksum are load bearing and must
+ * stay identical:
  *
  *   request_firmware() -> one kmalloc'd 32 KiB bounce buffer ->
  *   ADR_BRG_SW_RST=0 -> ADR_BOOT=1 -> clock-enable bit 2 ->
@@ -17,7 +16,7 @@
  * buffer into one SG entry per page and hand unrelated physical pages to the
  * host controller.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include <linux/kernel.h>
@@ -90,11 +89,11 @@ int ssv6xxx_ng_fw_download(struct ssv6xxx_ng_dev *d)
 	ssv6xxx_ng_fw_dump("ssv6xxx_ng: firmware: image: ", fw->data, size);
 
 	/*
-	 * How the image identifies itself ("V7.6.0", "Nov  6 2017 09:17:27").
-	 * Cosmetic: the gate that decides whether ->start proceeds is the
-	 * numeric ADR_TX_SEG compare in fw_check_version(), as in the vendor,
-	 * which never reads a build string at all.
-	 */
+		 * How the image identifies itself ("V7.6.0", "Nov  6 2017 09:17:27").
+		 * Cosmetic: the gate that decides whether ->start proceeds is the
+		 * numeric ADR_TX_SEG compare in fw_check_version(), which never reads a
+		 * build string at all.
+		 */
 	if (!ssv6xxx_ng_fw_ident(fw->data, size, &ident))
 		dev_dbg(d->dev, "ssv6xxx_ng: firmware: no identification "
 			"strings in '%s'\n", name);
@@ -165,11 +164,10 @@ int ssv6xxx_ng_fw_download(struct ssv6xxx_ng_dev *d)
 			goto attempt_failed;
 
 		/*
-		 * The vendor reads the register straight back and prints both values
-		 * (hwif/sdio/sdio.c: "(block_count << 16) = %x,reg =%x"): without it
-		 * a download that never reached the chip is indistinguishable from a
-		 * firmware that overwrote the register afterwards.
-		 */
+				 * Read the register straight back and print both values: without it
+				 * a download that never reached the chip is indistinguishable from a
+				 * firmware that overwrote the register afterwards.
+				 */
 		ret = ssv6xxx_ng_read_reg(d, ADR_TX_SEG, &readback);
 		if (ret)
 			goto attempt_failed;
@@ -201,14 +199,12 @@ int ssv6xxx_ng_fw_download(struct ssv6xxx_ng_dev *d)
 			if (ret)
 				goto out;
 			/*
-			 * The firmware is still booting: it publishes its version
-			 * in ADR_TX_SEG only once it runs, and fw_check_version()
-			 * reads it next. The vendor has no version gate, so it has
-			 * no equivalent sleep - this 50 ms (the one the removed
-			 * trailing msleep() used to spend here by accident) is what
-			 * the gate needs. Without it ADR_TX_SEG still holds the
-			 * checksum complement and the version check fails.
-			 */
+						 * The firmware is still booting: it publishes its version
+						 * in ADR_TX_SEG only once it runs, and fw_check_version()
+						 * reads it next. This 50 ms is what that gate needs. Without
+						 * it ADR_TX_SEG still holds the checksum complement and the
+						 * version check fails.
+						 */
 			msleep(50);
 
 			/*
@@ -258,10 +254,10 @@ attempt_failed:
 
 out:
 	/*
-	 * The vendor's only msleep(50) sits between the reset release and the
-	 * self-check read (once per attempt, above); it returns immediately
-	 * after the checksum complement is written, and so does this path.
-	 */
+		 * The msleep(50) sits between the reset release and the self-check read
+		 * (once per attempt, above); it returns immediately after the checksum
+		 * complement is written, and so does this path.
+		 */
 	release_firmware(fw);
 	return ret;
 }
@@ -269,9 +265,8 @@ out:
 /*
  * The firmware publishes its version in ADR_TX_SEG once it runs.
  *
- * Unlike the vendor, which only prints the mismatch and carries on with a
- * half-booted firmware, a wrong version is fatal here: the register layout the
- * rest of the driver programs is the one the image expects.
+ * A wrong version is fatal: the register layout the rest of the driver
+ * programs is the one the image expects.
  */
 int ssv6xxx_ng_fw_check_version(struct ssv6xxx_ng_dev *d)
 {

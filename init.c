@@ -2,16 +2,14 @@
 /*
  * ssv6xxx-ng - hardware bring-up: PHY/RF tables, MAC init, channel tuning
  *
- * The order below is the vendor's: ssv6xxx_init_hw() writes the RF table, the
- * PHY table and the pin/clock registers and tunes the default channel;
- * ssv6xxx_init_mac() resets the MAC, allocates the WSID packet buffers,
- * uploads the PHY info tables and the decision table, downloads the firmware
- * and checks its version. Deviating from that order is not cosmetic: the
- * firmware latches several of these registers at boot.
+ * The order below is load bearing: init_hw() writes the RF table, the PHY table
+ * and the pin/clock registers and tunes the default channel; init_mac() resets
+ * the MAC, allocates the WSID packet buffers, uploads the PHY info tables and
+ * the decision table, downloads the firmware and checks its version. Deviating
+ * from that order is not cosmetic: the firmware latches several of these
+ * registers at boot.
  *
- * Source: reference/ssv6xxx/smac/init.c.
- *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include <linux/kernel.h>
@@ -28,7 +26,7 @@
 #define SSV6XXX_NG_FAIL_MAX	100
 #define SSV6XXX_NG_RETRY_MAX	20
 
-/* Channel calibration rows (reference smac/dev.c:vt_tbl). */
+/* Channel calibration rows. */
 struct ssv6xxx_ng_calib {
 	u16 channel_id;
 	u32 rf_ctrl_n;
@@ -79,7 +77,7 @@ int ssv6xxx_ng_rf_disable(struct ssv6xxx_ng_dev *d)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Packet buffer allocator                                                  */
+/* Packet buffer allocator */
 /* ------------------------------------------------------------------------ */
 
 /* 1 = mailbox full, 0 = space, <0 = the status read itself failed. */
@@ -187,7 +185,7 @@ bool ssv6xxx_ng_pbuf_free(struct ssv6xxx_ng_dev *d, u32 pbuf_addr)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Channel tuning                                                           */
+/* Channel tuning */
 /* ------------------------------------------------------------------------ */
 
 static void ssv6xxx_ng_channel_touch(struct ssv6xxx_ng_dev *d, int ch)
@@ -317,10 +315,10 @@ int ssv6xxx_ng_set_channel(struct ssv6xxx_ng_dev *d, int ch)
 					break;
 				ret = ssv6xxx_ng_rf_enable(d);
 				/*
-				 * Which factory offset the block at the end of
-				 * this function applies: index 1 on channels
-				 * 1..7, index 2 above (the vendor's split).
-				 */
+								 * Which factory offset the block at the end of
+								 * this function applies: index 1 on channels
+								 * 1..7, index 2 above.
+								 */
 				tx_offset = ch <= 7 ? sh->cfg.tx_power_index_1 :
 						      sh->cfg.tx_power_index_2;
 				if (tx_offset)
@@ -352,22 +350,20 @@ int ssv6xxx_ng_set_channel(struct ssv6xxx_ng_dev *d, int ch)
 
 out:
 	/*
-	 * The vendor's channel-14 quirk: a lock reading of 0xff0 means the
-	 * interface is stuck, so reset it and let mac80211 restart the device.
-	 * Checked only on a failed lock, against the value the lock loop itself
-	 * read from ADR_READ_ONLY_FLAGS_1 - whatever other register a scratch
-	 * variable happens to hold could trigger the reset spuriously.
-	 */
+		 * Channel-14 quirk: a lock reading of 0xff0 means the interface is stuck,
+		 * so reset it and let mac80211 restart the device. Checked only on a
+		 * failed lock, against the value the lock loop itself read from
+		 * ADR_READ_ONLY_FLAGS_1 - whatever other register a scratch variable
+		 * happens to hold could trigger the reset spuriously.
+		 */
 	if (ch == 14 && !lock_ok && lock_val == 0xff0) {
 		dev_dbg(d->dev, "ssv6xxx_ng: phy: channel 14 lock stuck, "
 			"resetting\n");
 		/*
-		 * The vendor here does SMAC_IFC_RESET() + ssv6xxx_restart_hw()
-		 * (smac/dev.c:483): interface_reset() routes the RX flows to the
-		 * trash can (vendor-parity), and the restarted ->start() programs
-		 * them back - it re-runs init_mac() on every start, as the
-		 * vendor's own ssv6200_start() does.
-		 */
+				 * The recovery is interface_reset() - which routes the RX flows to
+				 * the trash can - plus a restart: the restarted ->start() programs
+				 * them back, since it re-runs init_mac() on every start.
+				 */
 		ssv6xxx_ng_interface_reset(d);
 		/*
 		 * restart_hw() queues mac80211's restart work: it only makes
@@ -384,9 +380,9 @@ out:
 	}
 
 	/*
-	 * Per-band TX power offset from the efuse. The vendor only clears the
-	 * field when the matching index is zero; keep that behaviour.
-	 */
+		 * Per-band TX power offset from the efuse. The field is only cleared when
+		 * the matching index is zero; keep that behaviour.
+		 */
 	if (ch <= 7) {
 		if (sh->cfg.tx_power_index_1) {
 			ssv6xxx_ng_read_reg(d, ADR_RX_TX_FSM_REGISTER, &regval);
@@ -429,17 +425,16 @@ out:
 }
 
 /* ------------------------------------------------------------------------ */
-/* Per-device table copies                                                  */
+/* Per-device table copies */
 /* ------------------------------------------------------------------------ */
 
 /*
- * The vendor keeps phy_setting/asic_rf_setting/phy_info_tbl in dev_tbl.c as
- * module-wide writable data and patches them in place, so a second adapter of a
- * different revision inherits the first one's RF patch, crystal and TX gain
- * settings. Copy them per device instead: init_hw() then patches and uploads
- * its own image. The templates in phy_tables.c are never written, so they also
- * stay identical for every probe (and check_writable.sh still finds writable
- * .data there, which is what the cfg80211-mutated tables need).
+ * Copy the tables per device instead of patching module-wide writable data:
+ * otherwise a second adapter of a different revision inherits the first one's
+ * RF patch, crystal and TX gain settings. init_hw() then patches and uploads
+ * its own image. The templates in phy_tables.c are never written, so they stay
+ * identical for every probe (and check_writable.sh still finds writable .data
+ * there, which is what the cfg80211-mutated tables need).
  */
 int ssv6xxx_ng_tables_alloc(struct ssv6xxx_ng_dev *d)
 {
@@ -484,7 +479,7 @@ void ssv6xxx_ng_tables_free(struct ssv6xxx_ng_dev *d)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Decision table                                                           */
+/* Decision table */
 /* ------------------------------------------------------------------------ */
 
 int ssv6xxx_ng_update_decision_table(struct ssv6xxx_ng_dev *d)
@@ -512,7 +507,7 @@ int ssv6xxx_ng_update_decision_table(struct ssv6xxx_ng_dev *d)
 }
 
 /* ------------------------------------------------------------------------ */
-/* init_hw                                                                  */
+/* init_hw */
 /* ------------------------------------------------------------------------ */
 
 static void ssv6xxx_ng_apply_rf_patch(struct ssv6xxx_ng_dev *d)
@@ -926,7 +921,7 @@ int ssv6xxx_ng_init_hw(struct ssv6xxx_ng_dev *d)
 }
 
 /* ------------------------------------------------------------------------ */
-/* init_mac                                                                 */
+/* init_mac */
 /* ------------------------------------------------------------------------ */
 
 static void ssv6xxx_ng_set_replay_ignore(struct ssv6xxx_ng_dev *d, u8 ignore)
@@ -1050,11 +1045,11 @@ int ssv6xxx_ng_init_mac(struct ssv6xxx_ng_dev *d)
 		temp[i] = ssv6xxx_ng_pbuf_alloc(d, 256, 0);
 	for (i = 0; i < ARRAY_SIZE(temp); i++) {
 		/*
-		 * A failed allocation returns 0: freeing it would act on packet
-		 * buffer ID 0 (the WSID 0 buffer) and corrupt the shared page
-		 * accounting. The vendor frees it anyway (smac/init.c); this is
-		 * a deliberate deviation on the failure path (spec.md §7).
-		 */
+				 * A failed allocation returns 0: freeing it would act on packet
+				 * buffer ID 0 (the WSID 0 buffer) and corrupt the shared page
+				 * accounting. This is a deliberate deviation on the failure path
+				 * (spec.md §7).
+				 */
 		if (!temp[i]) {
 			dev_dbg(d->dev, "ssv6xxx_ng: mac: probe allocation "
 				"%u failed\n", i);
@@ -1068,12 +1063,11 @@ int ssv6xxx_ng_init_mac(struct ssv6xxx_ng_dev *d)
 		sh->hw_sec_key[i] = sh->hw_buf_ptr[i];
 
 	/*
-	 * The security engine derives WSID N's key block from the single
-	 * SCRT_PKT_ID base as base + 0x10000 * N (sec.c,
-	 * ssv6xxx_ng_sec_key_tbl()): the packet buffer allocations must sit
-	 * one 64 KiB slot apart, exactly like the vendor's (smac/init.c scales
-	 * the same way). The register write above already assumes it.
-	 */
+		 * The security engine derives WSID N's key block from the single
+		 * SCRT_PKT_ID base as base + 0x10000 * N (sec.c, ssv6xxx_ng_sec_key_tbl()):
+		 * the packet buffer allocations must sit one 64 KiB slot apart. The
+		 * register write above already assumes it.
+		 */
 	for (i = 1; i < SSV_RC_MAX_STA; i++) {
 		if (sh->hw_buf_ptr[i] !=
 		    sh->hw_buf_ptr[0] + (0x10000 * i))
@@ -1138,12 +1132,12 @@ int ssv6xxx_ng_init_mac(struct ssv6xxx_ng_dev *d)
 	ssv6xxx_ng_write_reg(d, ADR_STA_MAC_0,
 			     get_unaligned_le32(&sh->cfg.maddr[0][0]));
 	/*
-	 * 16 bits, not 32: ADR_STA_MAC_1 and ADR_BSSID_1 carry MAC[47:32] /
-	 * BSSID[47:32] only (the GET_*_47_32 masks are 0x0000ffff). The vendor
-	 * casts the 6-byte address to u32 (init.c:998/1000) and so writes two
-	 * bytes read past the array into the reserved upper half; the low half,
-	 * the only one the MAC compares, is the same either way.
-	 */
+		 * 16 bits, not 32: ADR_STA_MAC_1 and ADR_BSSID_1 carry MAC[47:32] /
+		 * BSSID[47:32] only (the GET_*_47_32 masks are 0x0000ffff). Casting the
+		 * 6-byte address to u32 would write two bytes read past the array into the
+		 * reserved upper half; the low half, the only one the MAC compares, is the
+		 * same either way.
+		 */
 	ssv6xxx_ng_write_reg(d, ADR_STA_MAC_1,
 			     get_unaligned_le16(&sh->cfg.maddr[0][4]));
 	ssv6xxx_ng_write_reg(d, ADR_BSSID_0, get_unaligned_le32(&d->bssid[0]));
@@ -1159,26 +1153,23 @@ int ssv6xxx_ng_init_mac(struct ssv6xxx_ng_dev *d)
 	ssv6xxx_ng_write_reg(d, ADR_WSID1, 0x00000000);
 
 	/*
-	 * RX engine routes. Without hardware decryption, encrypted data frames
-	 * are handed to mac80211 untouched, so the MACRX -> HWHCI path is the
-	 * one to use for DATA and MNG.
-	 *
-	 * With the security engine active (hw_decrypt=1, sec.c) the data flow
-	 * is the vendor default (smac/init.c:1017): MACRX -> ENCRYPT_SEC ->
-	 * HWHCI. The engine passes unencrypted frames through and decrypts
-	 * the data frames its SCRT cipher types and the firmware's WSID watch
-	 * list select; MNG keeps the direct MACRX -> HWHCI path (the vendor
-	 * writes the same value without CONFIG_P2P_NOA/CONFIG_RX_MGMT_CHECK).
-	 *
-	 * Control frames are different and must go through the CPU:
-	 * BlockAck/BlockAckReq are generated by the MAC but processed by the
-	 * firmware (Enable_AMPDU_FW_Retry in the vendor ampdu.h, which is the
-	 * configuration its ampdu.c targets). Going straight to HWHCI leaves
-	 * them unprocessed: the firmware then never updates the BA window, never
-	 * reports SOC_EVT_RC_AMPDU_REPORT and the driver sees nothing but
-	 * NO_BA/800 ms timeouts, with TX effectively stalled. The vendor writes
-	 * exactly this value in ssv6xxx_init_mac().
-	 */
+		 * RX engine routes. Without hardware decryption, encrypted data frames are
+		 * handed to mac80211 untouched, so the MACRX -> HWHCI path is the one to
+		 * use for DATA and MNG.
+		 *
+		 * With the security engine active (hw_decrypt=1, sec.c) the data flow is
+		 * MACRX -> ENCRYPT_SEC -> HWHCI. The engine passes unencrypted frames
+		 * through and decrypts the data frames its SCRT cipher types and the
+		 * firmware's WSID watch list select; MNG keeps the direct MACRX -> HWHCI
+		 * path.
+		 *
+		 * Control frames are different and must go through the CPU:
+		 * BlockAck/BlockAckReq are generated by the MAC but processed by the
+		 * firmware (Enable_AMPDU_FW_Retry). Going straight to HWHCI leaves them
+		 * unprocessed: the firmware then never updates the BA window, never
+		 * reports SOC_EVT_RC_AMPDU_REPORT and the driver sees nothing but
+		 * NO_BA/800 ms timeouts, with TX effectively stalled.
+		 */
 	if (ssv6xxx_ng_hw_decrypt_enabled(d)) {
 		ssv6xxx_ng_write_reg(d, ADR_RX_FLOW_DATA,
 				     M_ENG_MACRX | (M_ENG_ENCRYPT_SEC << 4) |
@@ -1225,13 +1216,13 @@ void ssv6xxx_ng_deinit_mac(struct ssv6xxx_ng_dev *d)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Basic-rate ACK rate of the PHY info table                                 */
+/* Basic-rate ACK rate of the PHY info table */
 /* ------------------------------------------------------------------------ */
 
 /*
  * The per-rate PHY info entries carry a 6-bit ACK rate field at bits 4..9
- * (vendor UPDATE_PHY_INFO_ACK_RATE, ssv_rc.c); it selects the rate the
- * firmware answers a frame received at that rate with.
+ * (UPDATE_PHY_INFO_ACK_RATE); it selects the rate the firmware answers a frame
+ * received at that rate with.
  */
 static int ssv6xxx_ng_rc_update_bmode_ctrl_rate(struct ssv6xxx_ng_dev *d,
 						int rate_tbl_idx,
@@ -1253,9 +1244,9 @@ static int ssv6xxx_ng_rc_update_bmode_ctrl_rate(struct ssv6xxx_ng_dev *d,
 
 /*
  * CCK entries 0..3 (long preamble) and 4..6 (short preamble, i+3) of the
- * per-rate PHY info table acknowledge at the lowest basic rate at or below
- * them (vendor ssv6xxx_rc_update_basic_rate(), BSS_CHANGED_BASIC_RATES;
- * mac80211's basic_rates bitmap is over the band rates, 0 = 1 Mbit).
+ * per-rate PHY info table acknowledge at the lowest basic rate at or below them
+ * (BSS_CHANGED_BASIC_RATES; mac80211's basic_rates bitmap is over the band
+ * rates, 0 = 1 Mbit).
  */
 int ssv6xxx_ng_rc_update_basic_rate(struct ssv6xxx_ng_dev *d, u32 basic_rates)
 {
@@ -1289,7 +1280,7 @@ out:
 }
 
 /* ------------------------------------------------------------------------ */
-/* INIT_CALI host command                                                   */
+/* INIT_CALI host command */
 /* ------------------------------------------------------------------------ */
 
 int ssv6xxx_ng_do_iq_calib(struct ssv6xxx_ng_dev *d)

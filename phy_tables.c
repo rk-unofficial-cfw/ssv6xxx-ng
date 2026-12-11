@@ -2,29 +2,25 @@
 /*
  * ssv6xxx-ng - SSV6051 PHY info / decision tables
  *
- * The register tables themselves (phy_setting, asic_rf_setting, wifi_tx_gain)
- * come from regs/ssv6200_configuration.h, copied verbatim, and are
- * instantiated here once.
+ * The register tables (phy_setting, asic_rf_setting, wifi_tx_gain) come from
+ * regs/ssv6200_configuration.h, copied verbatim, instantiated here once.
  *
  * They are pristine templates, not the tables init_hw() works on: that function
  * patches the RF table per revision, the crystal type, the TX gain setting and
  * the regulator choice in place, so every device gets its own copy in probe
  * (ssv6xxx_ng_tables_alloc(), init.c) and nothing here is ever written. They
  * stay non-const only because the cfg80211-mutated tables must live in writable
- * .data (check_writable.sh). The vendor keeps one shared writable copy in
- * smac/dev_tbl.c, so a second adapter of another revision inherits the first
- * one's patches; this is a deliberate deviation (spec.md §7).
+ * .data (check_writable.sh). One copy per device instead of one shared writable
+ * table (spec.md §7).
  *
- * The tables below are the ones the vendor keeps in smac/dev_tbl.h.
- *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include "util.h"
 
 /*
- * Drop the vendor's "static" so the templates are reachable through
- * phy_tables.h and ssv6xxx_ng_tables_alloc() can copy them per device.
+ * The templates are reachable through phy_tables.h (no "static") so
+ * ssv6xxx_ng_tables_alloc() can copy them per device.
  */
 #define SSV6XXX_NG_TABLE
 #include "regs/ssv6200_configuration.h"

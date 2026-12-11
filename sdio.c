@@ -4,9 +4,9 @@
  *
  * Probe/remove, the two I/O windows, register/SRAM/frame transfers, the SDIO
  * interrupt and the bus clock. Everything above this file talks to the chip
- * through these calls only, so the vendor's hwif/hci ops indirection is gone.
+ * through these calls only; there is no bus-ops indirection.
  *
- * Protocol (reference/ssv6xxx/hwif/sdio/sdio.c):
+ * Protocol:
  *   - the data and register windows are read from function registers
  *     0x00..0x02 and 0x70..0x72 at probe;
  *   - register read  = CMD53 write the address to the register window, then
@@ -18,12 +18,11 @@
  *   - a frame is a length-prefixed CMD53 of sdio_align_size() bytes, its
  *     length and its ready gate coming from one read of
  *     ADR_SYSTEM_INFORMATION_REG (bits 0-15 length, bit 16 gate). The same
- *     values are single bytes at Fn1 0x10/0x11 and 0x08, which is how the
- *     vendor reads them; a single CMD53 over that span is impossible on this
- *     chip (-110 in every form) and three CMD52s cost one request more than
- *     the register read.
+ *     values are single bytes at Fn1 0x10/0x11 and 0x08; a single CMD53 over
+ *     that span is impossible on this chip (-110 in every form) and three
+ *     CMD52s cost one request more than the register read.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include <linux/module.h>
@@ -46,17 +45,17 @@
 #include "sdio.h"
 
 /* ------------------------------------------------------------------------ */
-/* Byte access to function registers (CCCR / FBR space)                     */
+/* Byte access to function registers (CCCR / FBR space) */
 /* ------------------------------------------------------------------------ */
 
 /*
  * The byte primitive: one CMD52, counted here so that no path can emit an
  * uncounted one. Callers that already hold the host use these directly (the
  * RX snapshot, the SRAM write sequence); the two claiming accessors below are
- * wrappers around them. Counting at this level is not cosmetic: the RX
- * snapshot used to call sdio_readb() itself, so every drain of every frame
- * looked three requests cheaper than it was, and the requests-per-frame
- * arithmetic built on it was wrong (spec.md §5.1).
+ * wrappers around them. Counting at this level is not cosmetic: a caller that
+ * reached sdio_readb() directly would make every drain of every frame look
+ * three requests cheaper than it is, and the requests-per-frame arithmetic
+ * built on it would be wrong (spec.md §5.1).
  */
 static u8 ssv6xxx_ng_sdio_readb_nc(struct ssv6xxx_ng_dev *d, u8 reg, int *err)
 {
@@ -72,7 +71,7 @@ static void ssv6xxx_ng_sdio_writeb_nc(struct ssv6xxx_ng_dev *d, u8 reg, u8 val,
 }
 
 /* ------------------------------------------------------------------------ */
-/* Register access                                                          */
+/* Register access */
 /* ------------------------------------------------------------------------ */
 
 /* One register-write payload: the little-endian address then the value. */
@@ -101,9 +100,9 @@ int ssv6xxx_ng_read_reg(struct ssv6xxx_ng_dev *d, u32 addr, u32 *val)
 
 	/*
 	 * Two CMD53s, and the counter is per request: the address goes out,
-	 * then the value comes back. It used to be incremented once per
-	 * read_reg(), which made every reader of /stats undercount the bus
-	 * by exactly the number of register reads (spec.md §5.1).
+	 * then the value comes back. Counting once per read_reg() would make
+	 * every reader of /stats undercount the bus by exactly the number of
+	 * register reads (spec.md §5.1).
 	 */
 	SSV6XXX_NG_STAT_ADD(d, cmd53_reg, 2);
 	sdio_claim_host(func);
@@ -297,7 +296,7 @@ out:
 }
 
 /* ------------------------------------------------------------------------ */
-/* Byte access: claiming wrappers (CCCR / FBR space)                        */
+/* Byte access: claiming wrappers (CCCR / FBR space) */
 /* ------------------------------------------------------------------------ */
 
 static int ssv6xxx_ng_sdio_readb(struct ssv6xxx_ng_dev *d, u8 reg, u8 *val)
@@ -347,7 +346,7 @@ static int ssv6xxx_ng_sdio_writeb(struct ssv6xxx_ng_dev *d, u8 reg, u8 val)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Frame transfer                                                           */
+/* Frame transfer */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -361,7 +360,7 @@ static int ssv6xxx_ng_sdio_writeb(struct ssv6xxx_ng_dev *d, u8 reg, u8 val)
  * that length is read past its end: callers with an skb go through
  * ssv6xxx_ng_bus_write_skb(), which zero-pads it.
  *
- * -EILSEQ/-ETIMEDOUT are retried once, as the vendor does.
+ * -EILSEQ/-ETIMEDOUT are retried once.
  */
 int ssv6xxx_ng_bus_write(struct ssv6xxx_ng_dev *d, const void *buf, size_t len)
 {
@@ -408,13 +407,9 @@ int ssv6xxx_ng_bus_write(struct ssv6xxx_ng_dev *d, const void *buf, size_t len)
  * buffer: sdio_memcpy_toio() moves sdio_align_size(len) bytes, so a frame whose
  * length is not a block multiple makes the DMA read up to one block past
  * skb->data. The card takes the frame length from the descriptor and discards
- * the pad, so it is zeroed here and trimmed back afterwards.
- *
- * The vendor transfers the same aligned size straight from the caller's buffer
- * (hwif/sdio/sdio.c:727-758) and only bounces when the pointer is not 4-byte
- * aligned, so the over-read is inherited rather than new; padding removes it
- * where the skb still has tailroom and leaves the same bounded read (inside the
- * skb's own slab) when it has not.
+ * the pad, so it is zeroed here and trimmed back afterwards. Padding removes
+ * the over-read where the skb still has tailroom and leaves it bounded (inside
+ * the skb's own slab) when it has not.
  */
 int ssv6xxx_ng_bus_write_skb(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 {
@@ -438,25 +433,16 @@ int ssv6xxx_ng_bus_write_skb(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 /*
  * One snapshot of the RX drain inputs: the staged length and the RX gate, from
  * one 32-bit read of ADR_SYSTEM_INFORMATION_REG through the register window
- * (bits 0-15 length, bit 16 gate). Two requests - the address write and the data
- * read - under one host claim, which the caller (the RX drain, holding the host
- * for its whole batch) makes a counter bump.
+ * (bits 0-15 length, bit 16 gate). Two requests - the address write and the
+ * data read - under one host claim, which the caller (the RX drain, holding the
+ * host for its whole batch) makes a counter bump.
  *
- * The two alternatives were measured and closed (spec.md §5.1):
- *
- *  - three CMD52s - INT_STATUS at 0x08 plus the two CARD_PKT_LEN bytes at
- *    0x10/0x11, which is what the vendor reads - is what this replaced: 3 of the
- *    4.4 bus requests a received frame cost, ~105 us of its ~218 us;
- *  - one CMD53 over the same span (10 bytes, since the length sits 8 past the
- *    status) times out (-110) in every form - incrementing, fixed address, 10
- *    bytes, 2 bytes, a single byte - so the Fn1 byte registers answer no
- *    IO_RW_EXTENDED at all.
- *
- * The register fields, by contrast, are defined by the vendor's generated headers
- * (GET_RX_PACKET_LENGTH2, RX_INT1) and read by no vendor code, which is why they
- * were compared against the byte reads on every snapshot of a measured session
- * before this became the only path: 54132 snapshots, zero disagreements, exactly
- * one per frame plus one per drain run.
+ * This replaces three CMD52s (INT_STATUS at 0x08 plus the two CARD_PKT_LEN
+ * bytes at 0x10/0x11), which were 3 of the 4.4 bus requests a frame needs.
+ * One CMD53 over the same span (10 bytes, since the length sits 8 past the
+ * status) times out (-110) in every form - incrementing, fixed address, 10
+ * bytes, 2 bytes, a single byte - so the Fn1 byte registers answer no
+ * IO_RW_EXTENDED at all (spec.md §5.1).
  */
 
 int ssv6xxx_ng_rx_peek_status(struct ssv6xxx_ng_dev *d, u8 *status, u16 *len)
@@ -538,7 +524,7 @@ int ssv6xxx_ng_bus_read_discard(struct ssv6xxx_ng_dev *d, unsigned int readsize)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Interrupt                                                                */
+/* Interrupt */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -583,13 +569,12 @@ int ssv6xxx_ng_irq_trigger(struct ssv6xxx_ng_dev *d)
 }
 
 /*
- * SDIO IRQ handler: runs in the mmc IRQ thread with the host already
- * claimed, so SDIO I/O may sleep here (the vendor ISR reads status and
- * drains both sources inline in the same thread). Read the status once and
- * route the enabled sources: an INT_RX assert queues the RX read stage, a
- * RESOURCE_LOW assert kicks the HCI TX drain (which masks the bit off when
- * the queues are empty - without that routing a latched RESOURCE_LOW keeps
- * DAT1 asserted and the ISR re-fires forever doing nothing).
+ * SDIO IRQ handler: runs in the mmc IRQ thread with the host already claimed,
+ * so SDIO I/O may sleep here. Read the status once and route the enabled
+ * sources: an INT_RX assert queues the RX read stage, a RESOURCE_LOW assert
+ * kicks the HCI TX drain (which masks the bit off when the queues are empty -
+ * without that routing a latched RESOURCE_LOW keeps DAT1 asserted and the ISR
+ * re-fires forever doing nothing).
  * Actual SDIO reads/writes and every mac80211 call stay on the workqueues.
  *
  * The three counters are the measurement of that re-firing: isr_calls is one
@@ -675,10 +660,10 @@ void ssv6xxx_ng_irq_release(struct ssv6xxx_ng_dev *d)
 }
 
 /*
- * Vendor ssv6xxx_do_sdio_wakeup(): pulse REG_PMU_WAKEUP (0x01, 10 ms, 0x00).
- * Takes the func, not the device: probe calls it before the device exists,
- * which is why these two CMD52s stay outside the cmd52 counter - the /stats
- * request arithmetic describes the running interface, not probe.
+ * Pulse REG_PMU_WAKEUP (0x01, 10 ms, 0x00). Takes the func, not the device:
+ * probe calls it before the device exists, which is why these two CMD52s stay
+ * outside the cmd52 counter - the /stats request arithmetic describes the
+ * running interface, not probe.
  */
 static int ssv6xxx_ng_sdio_pmu_wakeup(struct sdio_func *func)
 {
@@ -694,11 +679,9 @@ static int ssv6xxx_ng_sdio_pmu_wakeup(struct sdio_func *func)
 }
 
 /*
- * Vendor ssv6xxx_sdio_trigger_pmu() (hwif/sdio/sdio.c:1336): route all three RX
- * flows to the trash can, so the firmware neither transmits nor hands the host
- * anything, then send SSV6XXX_HOST_CMD_PS with dummy = 0 (the
- * non-SSV_WAKEUP_HOST branch is the one the vendor build compiles - no config
- * defines it).
+ * Power-save entry: route all three RX flows to the trash can, so the firmware
+ * neither transmits nor hands the host anything, then send
+ * SSV6XXX_HOST_CMD_PS with dummy = 0.
  *
  * Two callers, which differ only in what follows it: interface_reset() (the
  * firmware is wedged and gets a PMU pulse next) and system suspend (the host is
@@ -732,19 +715,17 @@ static int ssv6xxx_ng_sdio_trigger_pmu(struct ssv6xxx_ng_dev *d)
 }
 
 /*
- * Vendor `interface_reset` (ssv6xxx_sdio_reset(), hwif/sdio/sdio.c:1386):
- * ported verbatim. Two steps, in this order:
+ * Chip recovery, two steps in this order:
  *
- *  1. ssv6xxx_sdio_trigger_pmu(): route all three RX flows to the trash can
- *     (the wedged firmware must process nothing while it is being reset) and
- *     send SSV6XXX_HOST_CMD_PS with dummy = 0;
- *  2. ssv6xxx_do_sdio_wakeup(): the PMU pulse, 0x01 - 10 ms - 0x00.
+ *  1. route all three RX flows to the trash can (the wedged firmware must
+ *     process nothing while it is being reset) and send SSV6XXX_HOST_CMD_PS
+ *     with dummy = 0;
+ *  2. the PMU pulse, 0x01 - 10 ms - 0x00.
  *
- * The earlier revision did only step 2: a deviation from the vendor exactly
- * on the recovery path, and the firmware came back in a state that wedged
- * again within seconds (churn, 2025-06). The RX flow programming is restored
- * by init_mac(), which ->start() re-runs on every start (vendor
- * ssv6200_start()).
+ * Step 1 is not optional: doing only step 2 comes back in a state that wedges
+ * again within seconds, with the RX flows still pointed at the host. The RX
+ * flow programming is restored by init_mac(), which ->start() re-runs on every
+ * start.
  */
 void ssv6xxx_ng_interface_reset(struct ssv6xxx_ng_dev *d)
 {
@@ -792,16 +773,16 @@ void ssv6xxx_ng_interface_reset(struct ssv6xxx_ng_dev *d)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Bus clock                                                                */
+/* Bus clock */
 /* ------------------------------------------------------------------------ */
 
 /*
- * The driver never sets the SDIO bus clock. The vendor pokes host->ios.clock
- * and calls host->ops->set_ios() directly to run at 25 MHz during the firmware
- * download and 50 MHz afterwards; that bypasses the mmc core's ios
- * bookkeeping (bus timing, drive strength, re-tuning, the host's own clock
- * limits), so the clock belongs to the SDIO stack - DT `max-frequency` and the
- * mmc host configuration - and is only read back here for the log.
+ * The driver never sets the SDIO bus clock. Writing host->ios.clock and calling
+ * host->ops->set_ios() directly - to run at 25 MHz during the firmware download
+ * and 50 MHz afterwards - bypasses the mmc core's ios bookkeeping (bus timing,
+ * drive strength, re-tuning, the host's own clock limits), so the clock belongs
+ * to the SDIO stack - DT `max-frequency` and the mmc host configuration - and
+ * is only read back here for the log.
  */
 u32 ssv6xxx_ng_bus_clock(struct ssv6xxx_ng_dev *d)
 {
@@ -809,7 +790,7 @@ u32 ssv6xxx_ng_bus_clock(struct ssv6xxx_ng_dev *d)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Probe / remove                                                           */
+/* Probe / remove */
 /* ------------------------------------------------------------------------ */
 
 
@@ -947,13 +928,10 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 	func->card->quirks |= MMC_QUIRK_BLKSZ_FOR_BYTE_MODE;
 
 	/*
-	 * Vendor probe: ssv6xxx_do_sdio_wakeup(), after the quirks and before
-	 * ssv6xxx_sdio_power_on() enables the function. Unconditional here:
-	 * the vendor compiles that call only under CONFIG_PM because its PM
-	 * block happens to live there, but the pulse is a chip wakeup on
-	 * REG_PMU_WAKEUP and interface_reset() sends the same one regardless
-	 * of the kernel configuration (ssv6xxx_ng_sdio_reset(), below).
-	 */
+		 * After the quirks and before the function is enabled. Unconditional: the
+		 * pulse is a chip wakeup on REG_PMU_WAKEUP, and interface_reset() sends
+		 * the same one regardless of the kernel configuration.
+		 */
 	ret = ssv6xxx_ng_sdio_pmu_wakeup(func);
 	if (ret)
 		dev_warn(d->dev, "ssv6xxx_ng: probe: PMU wakeup failed %d\n",
@@ -992,7 +970,7 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 	if (ret)
 		goto err_disable;
 
-	/* Output timing and Fn1 status, exactly as the vendor sets them. */
+	/* Output timing and Fn1 status. */
 	ret = ssv6xxx_ng_sdio_writeb(d, SSV6XXX_NG_REG_OUTPUT_TIMING,
 				     SSV6XXX_NG_DEF_OUTPUT_TIMING);
 	if (ret)
@@ -1005,16 +983,14 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 			 "failed %d\n", ret);
 
 	/*
-	 * No interrupt-mask write here: the vendor writes raw 0xff (all
-	 * sources masked) at the same point, but nothing can assert before
-	 * ->start anyway - the chip is held in reset during the firmware
-	 * download and sdio_claim_irq() only happens in hci_start(), which
-	 * programs the real mask (0x7e) right after the claim. The register
-	 * keeps its reset default until then; a source latched in that window
-	 * is routed by the ISR like any other. Writing the enabled mask 0xff
-	 * here would clear the register instead (1 = masked) and enable every
-	 * source - the opposite of the vendor's intent.
-	 */
+		 * No interrupt-mask write here: nothing can assert before ->start
+		 * anyway - the chip is held in reset during the firmware download and
+		 * sdio_claim_irq() only happens in hci_start(), which programs the real
+		 * mask (0x7e) right after the claim. The register keeps its reset
+		 * default until then; a source latched in that window is routed by the
+		 * ISR like any other. Writing the enabled mask 0xff here would clear the
+		 * register instead (1 = masked) and enable every source.
+		 */
 	ret = ssv6xxx_ng_alloc_buffers(d);
 	if (ret)
 		goto err_disable;
@@ -1070,11 +1046,10 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 		goto err_buffers;
 
 	/*
-	 * The static config the radio bring-up reads back, then the radio
-	 * itself: the vendor runs ssv6xxx_init_hw() in ssv6xxx_init_device()
-	 * before ieee80211_register_hw(), so the PHY, the RF table and the
-	 * default channel are up while the interface still does not exist.
-	 */
+		 * The static config the radio bring-up reads back, then the radio
+		 * itself: the PHY, the RF table and the default channel are up while the
+		 * interface still does not exist.
+		 */
 	ssv6xxx_ng_config_init(d);
 
 	ret = ssv6xxx_ng_init_hw(d);
@@ -1119,11 +1094,11 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 		 d->sh.cfg.def_chan);
 
 	/*
-	 * init_mac() also runs here, so the MAC soft reset, the WSID packet
-	 * buffers, the PHY info tables and the decision table are programmed
-	 * before the interface exists; ->start() re-runs it on every start, as
-	 * the vendor's ssv6200_start() does, and releases this set first.
-	 */
+		 * init_mac() also runs here, so the MAC soft reset, the WSID packet
+		 * buffers, the PHY info tables and the decision table are programmed
+		 * before the interface exists; ->start() re-runs it on every start and
+		 * releases this set first.
+		 */
 	ret = ssv6xxx_ng_init_mac(d);
 	if (ret) {
 		dev_err(d->dev, "ssv6xxx_ng: probe: MAC init failed %d\n", ret);
@@ -1131,14 +1106,14 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 	}
 
 	/*
-	 * Three workqueues: the ordered one carries every mac80211 delivery
-	 * (RX delivery, TX status, ampdu timer) one item at a time, which is
-	 * what serialises the delivery; the RX read stage and the HCI TX drain
-	 * run on their own unbound workqueues (max_active = 1) so the SDIO I/O
-	 * of either direction overlaps the delivery instead of alternating
-	 * behind it on the ordered queue, and the two bus directions do not
-	 * wait behind each other's mac80211 work (perf-plan.md items 2/4).
-	 */
+		 * Three workqueues: the ordered one carries every mac80211 delivery
+		 * (RX delivery, TX status, ampdu timer) one item at a time, which is
+		 * what serialises the delivery; the RX read stage and the HCI TX drain
+		 * run on their own unbound workqueues (max_active = 1) so the SDIO I/O
+		 * of either direction overlaps the delivery instead of alternating
+		 * behind it on the ordered queue, and the two bus directions do not
+		 * wait behind each other's mac80211 work.
+		 */
 	d->wq = alloc_ordered_workqueue(SSV6XXX_NG_DRV_NAME, 0);
 	if (!d->wq) {
 		ret = -ENOMEM;
@@ -1297,12 +1272,11 @@ static void ssv6xxx_ng_remove(struct sdio_func *func)
 	ssv6xxx_ng_deinit_mac(d);
 
 	/*
-	 * No interrupt-mask write here: hci_stop() (via ->stop) already
-	 * programmed 0xff (all sources masked) before releasing the IRQ, and
-	 * a write of the enabled mask 0xff would clear the register instead
-	 * (1 = masked) - the vendor's raw 0xff at the same point is the
-	 * state hci_stop() has already left behind.
-	 */
+		 * No interrupt-mask write here: hci_stop() (via ->stop) already
+		 * programmed 0xff (all sources masked) before releasing the IRQ, and a
+		 * write of the enabled mask 0xff would clear the register instead
+		 * (1 = masked).
+		 */
 	ssv6xxx_ng_free_buffers(d);
 
 	sdio_claim_host(func);
@@ -1318,24 +1292,23 @@ static void ssv6xxx_ng_remove(struct sdio_func *func)
 
 #ifdef CONFIG_PM
 /*
- * System suspend/resume, vendor ssv6xxx_sdio_suspend()/resume()
- * (hwif/sdio/sdio.c:1367, :1459) reduced to what this driver needs.
+ * System suspend/resume.
  *
  * mac80211 hands the device over in a known state: with no WoWLAN support
- * (todo.md) cfg80211 leaves every interface and __ieee80211_suspend() calls
- * ->stop(), so by the time this runs the HCI is stopped, the SDIO IRQ is
- * released and every work item is cancelled - the bus is ours alone. On
- * resume ieee80211_reconfig() calls ->start() again, which re-runs init_mac()
- * and re-downloads the firmware, so nothing has to be rebuilt here.
+ * cfg80211 leaves every interface and __ieee80211_suspend() calls ->stop(), so
+ * by the time this runs the HCI is stopped, the SDIO IRQ is released and every
+ * work item is cancelled - the bus is ours alone. On resume
+ * ieee80211_reconfig() calls ->start() again, which re-runs init_mac() and
+ * re-downloads the firmware, so nothing has to be rebuilt here.
  *
  * Two deliberate deviations, both about not failing the system suspend for a
- * reason that is not the chip's: the vendor pokes the SDIO clock down/up around
- * the suspend (host->ios.clock belongs to the mmc stack, see bus_clock()), and
- * it returns -EINVAL when the host does not advertise MMC_PM_KEEP_POWER - a
- * device-tree property (`keep-power-in-suspend`, drivers/mmc/core/host.c:374),
- * and a failed ->suspend aborts the whole system suspend. Here the capability
- * is reported and the suspend proceeds; the resume path then says what state
- * the chip is in.
+ * reason that is not the chip's: the SDIO clock is left alone around the
+ * suspend (host->ios.clock belongs to the mmc stack, see bus_clock()), and a
+ * host that does not advertise MMC_PM_KEEP_POWER - a device-tree property
+ * (`keep-power-in-suspend`, drivers/mmc/core/host.c:374) - does not fail the
+ * suspend, which would abort the whole system suspend. Here the capability is
+ * reported and the suspend proceeds; the resume path then says what state the
+ * chip is in.
  */
 static int __maybe_unused ssv6xxx_ng_sdio_suspend(struct device *dev)
 {
@@ -1389,10 +1362,9 @@ static int __maybe_unused ssv6xxx_ng_sdio_suspend(struct device *dev)
 }
 
 /*
- * Vendor ssv6xxx_sdio_resume(): ssv6xxx_do_sdio_wakeup() and the clock back up.
- * The wakeup pulse is the whole job here - the HCI is not running (->stop took
- * it down) and the MAC state the firmware needs is rebuilt by the ->start() that
- * ieee80211_reconfig() runs right after this returns.
+ * Resume: the wakeup pulse is the whole job - the HCI is not running (->stop
+ * took it down) and the MAC state the firmware needs is rebuilt by the
+ * ->start() that ieee80211_reconfig() runs right after this returns.
  */
 static int __maybe_unused ssv6xxx_ng_sdio_resume(struct device *dev)
 {

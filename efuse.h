@@ -2,7 +2,7 @@
 /*
  * ssv6xxx-ng - chip identity and efuse decoding
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #ifndef _SSV6XXX_NG_EFUSE_H_

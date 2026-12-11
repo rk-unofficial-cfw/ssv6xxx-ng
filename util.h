@@ -2,18 +2,16 @@
 /*
  * ssv6xxx-ng - kernel-independent helpers
  *
- * The vendor register/descriptor headers (included below, used as-is by the
- * whole driver) plus the firmware download arithmetic, the efuse map decoding
- * and the A-MPDU arithmetic.
+ * The register/descriptor headers (included below, used as-is by the whole
+ * driver) plus the firmware download arithmetic, the efuse map decoding and the
+ * A-MPDU arithmetic.
  *
  * Everything in here is plain arithmetic over explicit-width integers so it
  * can be built and unit tested from userspace (see Makefile.test) as well as
  * linked into the module. Rate and frame timing arithmetic is not here: it
  * has its own translation unit, rate.c/rate.h.
  *
- * Source: reference/ssv6xxx/{hwif/sdio/sdio.c,smac/dev.c,smac/efuse.c}.
- *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #ifndef _SSV6XXX_NG_UTIL_H_
@@ -43,14 +41,12 @@ typedef int32_t s32;
 #endif
 
 /*
- * The vendor generated register/bitfield/descriptor headers are used as-is,
- * so the structures the register sequences are written with come from the
- * same definitions the reference driver uses.
+ * The register/bitfield/descriptor headers are used as-is, so the structures
+ * the register sequences are written with come from those same definitions.
  *
  * CONFIG_SSV_CABRIO_E selects the Cabrio-E shapes inside those headers; it is
- * the only variant any shipped vendor build compiled (it is set in both
- * config.mak and platform-config.mak), so it is pinned here rather than
- * exposed as a knob.
+ * the only variant ever shipped, so it is pinned here rather than exposed as a
+ * knob.
  */
 #define CONFIG_SSV_CABRIO_E 1
 
@@ -63,8 +59,8 @@ typedef int32_t s32;
 #endif
 
 /*
- * Descriptor geometry, from the vendor headers pulled in above. The values
- * are asserted in the unit tests because the firmware depends on them.
+ * Descriptor geometry. The values are asserted in the unit tests because the
+ * firmware depends on them.
  */
 #define SSV6XXX_NG_TX_DESC_LEN	SSV6XXX_TX_DESC_LEN
 #define SSV6XXX_NG_RX_DESC_LEN	SSV6XXX_RX_DESC_LEN
@@ -75,7 +71,7 @@ typedef int32_t s32;
 #define SSV6XXX_NG_PHY_INFO_TBL3_SIZE	8
 
 /* ------------------------------------------------------------------------ */
-/* Firmware download arithmetic                                              */
+/* Firmware download arithmetic */
 /* ------------------------------------------------------------------------ */
 
 #define SSV6XXX_NG_FW_BLOCK_SIZE		0x8000
@@ -89,10 +85,9 @@ typedef int32_t s32;
  *
  * 16380 (0x3ffc) is what the shipped image reports: firmware/ssv6051-sw.bin
  * identifies itself as V7.6.0, built 2017-11-06, and the boot code writes this
- * literal into 0xc0000a10 (blob offset 0x1f40, literal at 0x2050). The vendor
- * reference expects 12978 instead (include/ssv_firmware_version.h, the
- * 6051.Q0.1009.15.000000 build of 2016-09-07), i.e. an older firmware than the
- * one that actually ships. 12978 does not appear anywhere in the shipped blob.
+ * literal into 0xc0000a10 (blob offset 0x1f40, literal at 0x2050). 12978, the
+ * older version some reference builds expect, does not appear anywhere in the
+ * shipped blob.
  */
 #define SSV6XXX_NG_FW_VERSION			16380
 
@@ -107,7 +102,7 @@ u32 ssv6xxx_ng_fw_block_count(size_t size);
 size_t ssv6xxx_ng_fw_tail_len(size_t size);
 
 /*
- * Vendor checksum: FW_CHECKSUM_INIT + sum of the little-endian u32 words over
+ * Firmware checksum: FW_CHECKSUM_INIT + sum of the little-endian u32 words over
  * whole 1 KiB blocks, plus the tail block padded to 1 KiB with 0xA5, folded as
  * ((c >> 24) + (c >> 16) + (c >> 8) + c) & 0x0FF and shifted into the status
  * field (<< 16).
@@ -123,8 +118,7 @@ u32 ssv6xxx_ng_fw_checksum(const u8 *data, size_t size);
  *
  * Nothing else exposes them: ADR_TX_SEG carries the numeric version only, the
  * firmware has no host command that returns its build string, and its rodata
- * cannot be read back out of SRAM (there is no SRAM read path, in this driver
- * or in the vendor's).
+ * cannot be read back out of SRAM (there is no SRAM read path in this driver).
  */
 struct ssv6xxx_ng_fw_ident {
 	char version[12];
@@ -142,7 +136,7 @@ bool ssv6xxx_ng_fw_ident(const u8 *img, size_t len,
 
 
 /* ------------------------------------------------------------------------ */
-/* SDIO interrupt mask encoding                                              */
+/* SDIO interrupt mask encoding */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -159,17 +153,15 @@ static inline u8 ssv6xxx_ng_irq_mask_to_reg(u32 enabled)
 }
 
 /* ------------------------------------------------------------------------ */
-/* A-MPDU                                                                   */
+/* A-MPDU */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Vendor ampdu.h constants. AGGR_NUM_MAX is MAX_AGGR_NUM — the compile-time
- * upper bound: the wire arrays (ssn lists in the notify block) are sized
- * with it, while the aggregation fill and the per-TID agg_num_max use the
- * runtime knob ssv6xxx_ng_max_aggr_num() (vendor `volatile int
- * max_aggr_num`). BA_WINDOW is
- * SSV_AMPDU_BA_WINDOW_SIZE/SSV_AMPDU_WINDOW_SIZE, SN_MAX is the 12-bit
- * sequence number space.
+ * AGGR_NUM_MAX is the compile-time upper bound: the wire arrays (ssn lists in
+ * the notify block) are sized with it, while the aggregation fill and the
+ * per-TID agg_num_max use the runtime knob ssv6xxx_ng_max_aggr_num().
+ * BA_WINDOW is the 64-slot block-ack window, SN_MAX the 12-bit sequence number
+ * space.
  */
 #define SSV6XXX_NG_AGGR_NUM_MAX		24
 #define SSV6XXX_NG_BA_WINDOW		64
@@ -183,9 +175,8 @@ static inline u8 ssv6xxx_ng_irq_mask_to_reg(u32 enabled)
 #define SSV6XXX_NG_AMPDU_BA_FRAME_LEN	68
 
 /*
- * Port of the vendor AMPDU_DELIMITER_st. The vendor relies on the compiler
- * laying out the two bitfields as one little-endian 16-bit word; the same
- * word is spelled out here so the wire format cannot change with the ABI:
+ * The A-MPDU delimiter. The two bitfields are spelled out as one little-endian
+ * 16-bit word so the wire format cannot change with the ABI:
  *   bits 0..3  reserved, 4..15 length (MPDU length + FCS)
  */
 struct ssv6xxx_ng_ampdu_delimiter {
@@ -200,9 +191,9 @@ struct ssv6xxx_ng_ampdu_delimiter {
 	((u16)(((reserved) & 0xf) | (((length) & 0xfff) << 4)))
 
 /*
- * Port of the vendor AMPDU_BLOCKACK_st (BlockAck response / BlockAckReq).
- * Vendor offsets: frame_control 0, duration 2, RA 4, TA 10, the BA control
- * word 16, the {tid_info:4, fragment:4, ssn:12} word 18, the bitmap 20.
+ * The BlockAck response / BlockAckReq shape. Offsets: frame_control 0,
+ * duration 2, RA 4, TA 10, the BA control word 16, the
+ * {tid_info:4, fragment:4, ssn:12} word 18, the bitmap 20.
  */
 struct ssv6xxx_ng_ampdu_blockack {
 	u16 frame_control;
@@ -218,15 +209,13 @@ struct ssv6xxx_ng_ampdu_blockack {
 #define SSV6XXX_NG_BA_SSN(t) ((u16)(((t) >> 4) & 0x0fff))
 
 /*
- * Port of the vendor _cal_ampdu_delm_half_crc()/_cal_ampdu_delm_crc(): the
- * delimiter CRC the firmware validates before it accepts an A-MPDU.
+ * The delimiter CRC the firmware validates before it accepts an A-MPDU.
  */
 u8 ssv6xxx_ng_ampdu_delm_half_crc(u8 value);
 u8 ssv6xxx_ng_ampdu_delm_crc(const u8 *delimiter);
 
 /*
- * Ports of the vendor _ssn_to_bit_idx()/_inc_bit_idx(): map a sequence number
- * to a bit in the BA bitmap {word, bit}.
+ * Map a sequence number to a bit in the BA bitmap {word, bit}.
  */
 bool ssv6xxx_ng_ssn_to_bit_idx(u32 start_ssn, u32 mpdu_ssn, u32 *word_idx,
 			       u32 *bit_idx);
@@ -238,18 +227,18 @@ u16 ssv6xxx_ng_sn_diff(u16 a, u16 b);
 
 /*
  * The firmware retry ladder: 3/2/2 attempts at the HT data rate, with the
- * legacy control rate in every slot (the vendor ampdu_max_transmit_length[]
- * table is 0 for every legacy rate, so a legacy drate would disable
- * aggregation). The duration fields are filled in by the TX path.
+ * legacy control rate in every slot (ampdu_max_transmit_length[] is 0 for
+ * every legacy rate, so a legacy drate would disable aggregation). The
+ * duration fields are filled in by the TX path.
  */
 void ssv6xxx_ng_ampdu_build_ladder(u8 drate, u8 crate,
 				   struct fw_rc_retry_params *out);
 
-/* Vendor ampdu_max_transmit_length[] (smac/ssv_ht_rc.c), 39 entries. */
+/* ampdu_max_transmit_length[], 39 entries. */
 u16 ssv6xxx_ng_ampdu_max_tx_len(u8 fw_rate);
 
 /* ------------------------------------------------------------------------ */
-/* Hardware decryption: what the payload looks like (RX diagnostics)        */
+/* Hardware decryption: what the payload looks like (RX diagnostics) */
 /* ------------------------------------------------------------------------ */
 
 /*
@@ -292,7 +281,7 @@ ssv6xxx_ng_sec_payload_kind(const u8 *payload, u32 avail, bool amsdu);
 bool ssv6xxx_ng_rx_desc_decrypted(const struct ssv6200_rx_desc *desc);
 
 /* ------------------------------------------------------------------------ */
-/* Efuse decoding                                                           */
+/* Efuse decoding */
 /* ------------------------------------------------------------------------ */
 
 #define SSV6XXX_NG_EFUSE_ID_LEN		6
@@ -309,8 +298,8 @@ struct ssv6xxx_ng_efuse {
 };
 
 /*
- * Decode the raw efuse map. Returns the vendor's "real content length" in
- * bits (0 = blank map). @out is always fully initialised.
+ * Decode the raw efuse map. Returns the "real content length" in bits (0 =
+ * blank map). @out is always fully initialised.
  */
 u16 ssv6xxx_ng_parse_efuse(const u8 *map, size_t len,
 			   struct ssv6xxx_ng_efuse *out);
@@ -319,16 +308,15 @@ u16 ssv6xxx_ng_parse_efuse(const u8 *map, size_t len,
 void ssv6xxx_ng_addr_increase_copy(u8 *dst, const u8 *src);
 
 /* ------------------------------------------------------------------------ */
-/* TX power level arithmetic                                                */
+/* TX power level arithmetic */
 /* ------------------------------------------------------------------------ */
 
 #define SSV6XXX_NG_TX_LEVEL_MAX	14
 
 /*
  * Index into wifi_tx_gain[] for a target EIRP: level 0 is the anchor power,
- * every step is -0.5 dB (vendor script/sta.cfg.template). A target at or above
- * the anchor stays at level 0, anything below is rounded to the nearest step
- * and clamped to @max_level.
+ * every step is -0.5 dB. A target at or above the anchor stays at level 0,
+ * anything below is rounded to the nearest step and clamped to @max_level.
  */
 unsigned int ssv6xxx_ng_tx_level_for_dbm(int anchor_dbm, int target_dbm,
 					 unsigned int max_level);

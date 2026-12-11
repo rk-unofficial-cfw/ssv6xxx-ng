@@ -3,11 +3,10 @@
  * ssv6xxx-ng - SSV6051Z revision data
  *
  * Z uses its own RF patch values, replaces the first PHY_INFO_TBL1_SIZE
- * entries of the PHY info table (reference smac/init.c does a memcpy of
- * phy_info_6051z over phy_info_tbl) and needs the channel-dependent IPD rows
- * in ch_cfg_z (reference smac/init.c:struct ssv6xxx_ch_cfg ch_cfg_z[]).
+ * entries of the PHY info table and needs the channel-dependent IPD rows in
+ * ch_cfg_z.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include "ops.h"

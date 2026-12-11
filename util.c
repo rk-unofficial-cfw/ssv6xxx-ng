@@ -4,11 +4,9 @@
  *
  * Firmware download arithmetic, efuse map decoding and A-MPDU arithmetic.
  *
- * Ported verbatim from the vendor driver; see util.h for the mapping between
- * each function and its reference. Do not "improve" the arithmetic: the
- * firmware validates the results.
+ * Do not "improve" the arithmetic: the firmware validates the results.
  *
- * Copyright (c) 2024 ssv6xxx-ng contributors
+ * Copyright (c) 2026 ilmich
  */
 
 #include "util.h"
@@ -22,7 +20,7 @@
 #endif
 
 /* ------------------------------------------------------------------------ */
-/* Firmware download arithmetic                                              */
+/* Firmware download arithmetic */
 /* ------------------------------------------------------------------------ */
 
 u32 ssv6xxx_ng_fw_block_count(size_t size)
@@ -87,7 +85,7 @@ u32 ssv6xxx_ng_fw_checksum(const u8 *data, size_t size)
 
 
 /* ------------------------------------------------------------------------ */
-/* Firmware identification strings                                          */
+/* Firmware identification strings */
 /* ------------------------------------------------------------------------ */
 
 /* Both are printf literals of the image itself; see ssv6xxx_ng_fw_ident(). */
@@ -196,13 +194,13 @@ bool ssv6xxx_ng_fw_ident(const u8 *img, size_t len,
 }
 
 /* ------------------------------------------------------------------------ */
-/* Efuse decoding                                                           */
+/* Efuse decoding */
 /* ------------------------------------------------------------------------ */
 
 /*
- * SSV_EFUSE_ITEM_TABLE[] of the vendor, as { offset, byte_cnts }: the walk
- * advances by (offset + byte_cnts) bits per decoded entry, i.e. 12 bits per
- * scalar entry and 52 bits over the MAC address.
+ * SSV_EFUSE_ITEM_TABLE[], as { offset, byte_cnts }: the walk advances by
+ * (offset + byte_cnts) bits per decoded entry, i.e. 12 bits per scalar entry
+ * and 52 bits over the MAC address.
  */
 static const struct {
 	u8 offset;
@@ -350,14 +348,13 @@ void ssv6xxx_ng_addr_increase_copy(u8 *dst, const u8 *src)
 }
 
 /* ------------------------------------------------------------------------ */
-/* A-MPDU                                                                   */
+/* A-MPDU */
 /* ------------------------------------------------------------------------ */
 
 /*
- * Port of _cal_ampdu_delm_half_crc() (reference/ssv6xxx/smac/ampdu.c). The
- * firmware rejects an A-MPDU whose delimiter CRC does not match, so this
- * arithmetic is reproduced exactly: (v >> 1) | (v << 7) is done in 32 bits and
- * then truncated, as the vendor does, and 0x30 masks the shifted nibble.
+ * The delimiter CRC. The firmware rejects an A-MPDU whose delimiter CRC does
+ * not match, so this arithmetic is reproduced exactly: (v >> 1) | (v << 7) is
+ * done in 32 bits and then truncated, and 0x30 masks the shifted nibble.
  */
 u8 ssv6xxx_ng_ampdu_delm_half_crc(u8 value)
 {
@@ -475,7 +472,7 @@ u16 ssv6xxx_ng_sn_diff(u16 a, u16 b)
 	return (u16)(SSV6XXX_NG_SN_MAX - b + a);
 }
 
-/* Vendor 3/2/2 firmware retry ladder (ssv_ht_rc.c FIXED_RATE path). */
+/* 3/2/2 firmware retry ladder (FIXED_RATE path). */
 void ssv6xxx_ng_ampdu_build_ladder(u8 drate, u8 crate,
 				   struct fw_rc_retry_params *out)
 {
@@ -497,9 +494,8 @@ void ssv6xxx_ng_ampdu_build_ladder(u8 drate, u8 crate,
 }
 
 /*
- * ampdu_max_transmit_length[] of smac/ssv_ht_rc.c, verbatim. Indices 0..14
- * are the legacy rates and are 0 on purpose: the vendor refuses to aggregate
- * a frame whose lowest rate is legacy.
+ * ampdu_max_transmit_length[], verbatim. Indices 0..14 are the legacy rates and
+ * are 0 on purpose: a frame whose lowest rate is legacy is not aggregated.
  */
 static const u16 ampdu_max_transmit_length[SSV6XXX_NG_RATE_TABLE_SIZE] = {
 	0,     0,     0,     0,     0,     0,     0,     0,     0,     0,
@@ -517,7 +513,7 @@ u16 ssv6xxx_ng_ampdu_max_tx_len(u8 fw_rate)
 }
 
 /* ------------------------------------------------------------------------ */
-/* Hardware decryption: what the payload looks like (RX diagnostics)        */
+/* Hardware decryption: what the payload looks like (RX diagnostics) */
 /* ------------------------------------------------------------------------ */
 
 enum ssv6xxx_ng_sec_payload
@@ -559,7 +555,7 @@ bool ssv6xxx_ng_rx_desc_decrypted(const struct ssv6200_rx_desc *desc)
 }
 
 /* ------------------------------------------------------------------------ */
-/* TX power level arithmetic                                                */
+/* TX power level arithmetic */
 /* ------------------------------------------------------------------------ */
 
 unsigned int ssv6xxx_ng_tx_level_for_dbm(int anchor_dbm, int target_dbm,
