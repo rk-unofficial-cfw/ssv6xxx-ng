@@ -413,6 +413,18 @@ out:
 		}
 	}
 
+	/*
+	 * TX power last: the level follows the channel's ceiling, which
+	 * mac80211 has already folded into conf.power_level, and the efuse
+	 * offset above must not be rewritten afterwards. Only on a successful
+	 * tuning, and a failure here is reported but not propagated: the
+	 * channel change itself succeeded and mac80211 would otherwise tear the
+	 * interface down.
+	 */
+	if (!ret && ssv6xxx_ng_apply_tx_power(d))
+		dev_warn(d->dev, "ssv6xxx_ng: phy: TX power update on channel "
+			 "%d failed\n", ch);
+
 	return ret;
 }
 
@@ -595,6 +607,12 @@ static void ssv6xxx_ng_apply_tx_gain(struct ssv6xxx_ng_dev *d)
 		sh->phy_setting[i].data = data;
 		/* For the info-level PHY summary probe prints (sdio.c). */
 		sh->tx_power_setting = data;
+		/*
+		 * The baseline apply_tx_power() rebuilds from: revision default
+		 * plus the module parameters, without any regulatory level.
+		 */
+		sh->tx_gain_default = data;
+		sh->tx_power_level = 0;
 
 		dev_dbg(d->dev, "ssv6xxx_ng: phy: TX power setting 0x%08x\n",
 			data);
@@ -605,6 +623,140 @@ static void ssv6xxx_ng_apply_tx_gain(struct ssv6xxx_ng_dev *d)
 		sh->iqk_cfg->cfg_def_tx_scale_11g_p0d5 = (data >> 24) & 0xff;
 		break;
 	}
+}
+
+/*
+ * Rebuild ADR_TX_GAIN_FACTOR from the baseline. Only the halves with a
+ * non-zero level are replaced with the table row: 0 means "keep the chip's own
+ * value" - the resting state of the driver and what 0 in the tx_gain_*
+ * parameters has always meant. It is also the only representation the revision
+ * defaults have: Z's 0x60606060 is not a row, and Q programs 2 for 11b and 5
+ * for 11g/n.
+ */
+static u32 ssv6xxx_ng_tx_gain_value(struct ssv6xxx_ng_dev *d,
+				    unsigned int level_b, unsigned int level_gn)
+{
+	u32 data = d->sh.tx_gain_default;
+
+	if (level_b)
+		data = (data & 0xffff0000) | (wifi_tx_gain[level_b] & 0x0000ffff);
+	if (level_gn)
+		data = (data & 0x0000ffff) |
+		       (wifi_tx_gain[level_gn] & 0xffff0000);
+
+	return data;
+}
+
+int ssv6xxx_ng_apply_tx_power(struct ssv6xxx_ng_dev *d)
+{
+	struct ssv6xxx_ng_hw *sh = &d->sh;
+	unsigned int level = 0, level_b, level_gn, i;
+	int target = INT_MIN;
+	u32 data;
+	int ret;
+
+	/*
+	 * Two sources, exactly the two mac80211 itself takes the minimum of
+	 * (ieee80211_hw_conf_chan()):
+	 *
+	 * - hw->conf.power_level, what it computed for the current channel
+	 *   (chan->max_power, i.e. min(our declared EIRP, the regdomain), the
+	 *   per-vif level and the user setting folded together). 0 there means
+	 *   no chandef exists yet - probe, and the boot-time set_channel().
+	 * - the vif's own level, which is what `iw dev wlan0 set txpower`
+	 *   changes: with NL80211_FEATURE_VIF_TXPOWER mac80211 stores it per
+	 *   link and only recomputes hw->conf.power_level at the next channel
+	 *   change, so BSS_CHANGED_TXPOWER would otherwise be lost. INT_MIN
+	 *   means "not set".
+	 *
+	 * A configured pair of 0 dBm is a real request and must not be mistaken
+	 * for "nothing set": only INT_MIN is unset.
+	 */
+	if (d->hw->conf.power_level > 0)
+		target = d->hw->conf.power_level;
+	if (d->vif && d->vif->bss_conf.txpower != INT_MIN &&
+	    (target == INT_MIN || d->vif->bss_conf.txpower < target))
+		target = d->vif->bss_conf.txpower;
+
+	sh->tx_power_dbm = target;
+
+	if (target != INT_MIN)
+		level = ssv6xxx_ng_tx_level_for_dbm(ssv6xxx_ng_tx_max_eirp_dbm(),
+						    target,
+						    min_t(unsigned int,
+							  SSV6XXX_NG_TX_LEVEL_MAX,
+							  ssv6xxx_ng_wifi_tx_gain_len - 1));
+
+	/*
+	 * The module parameters can only make it quieter: 0 is "do not
+	 * override", so it enters the comparison as the loudest choice and an
+	 * explicit index wins with the larger (quieter) value.
+	 */
+	level_b = max(level, sh->cfg.wifi_tx_gain_level_b);
+	level_gn = max(level, sh->cfg.wifi_tx_gain_level_gn);
+
+	data = ssv6xxx_ng_tx_gain_value(d, level_b, level_gn);
+	if (data != sh->tx_power_setting) {
+		u32 readback = 0;
+
+		ret = ssv6xxx_ng_write_reg(d, ADR_TX_GAIN_FACTOR, data);
+		if (ret) {
+			dev_err(d->dev, "ssv6xxx_ng: phy: TX power write "
+				"failed %d\n", ret);
+			return ret;
+		}
+
+		/*
+		 * Read back for the log only: a mismatch does not undo the write
+		 * and failing the call would abort a channel change that already
+		 * happened, so it is reported and the value kept.
+		 */
+		if (!ssv6xxx_ng_read_reg(d, ADR_TX_GAIN_FACTOR, &readback) &&
+		    readback != data)
+			dev_warn(d->dev, "ssv6xxx_ng: phy: TX power reads back "
+				 "0x%08x, wrote 0x%08x\n", readback, data);
+
+		/* Keep the PHY image and the calibration template in step. */
+		for (i = 0; i < ssv6xxx_ng_phy_setting_len; i++) {
+			if (sh->phy_setting[i].address == ADR_TX_GAIN_FACTOR)
+				sh->phy_setting[i].data = data;
+		}
+		if (sh->iqk_cfg) {
+			sh->iqk_cfg->cfg_def_tx_scale_11b =
+				(data >> 0) & 0xff;
+			sh->iqk_cfg->cfg_def_tx_scale_11b_p0d5 =
+				(data >> 8) & 0xff;
+			sh->iqk_cfg->cfg_def_tx_scale_11g =
+				(data >> 16) & 0xff;
+			sh->iqk_cfg->cfg_def_tx_scale_11g_p0d5 =
+				(data >> 24) & 0xff;
+		}
+
+		sh->tx_power_setting = data;
+		sh->tx_power_level = level;
+		dev_dbg(d->dev, "ssv6xxx_ng: phy: TX power target %d dBm, "
+			"level %u/%u (11b/11g), TX_SCALE 0x%08x\n",
+			target, level_b, level_gn, data);
+	}
+
+	/*
+	 * Never re-send INIT_CALI from here, and that is measured, not cautious:
+	 * it is a 2.2 KB host command plus msleep(50) that makes the firmware
+	 * re-run its calibration, and issued on a live link it left the radio
+	 * receiving but unable to transmit - `iw link` showed 5602 RX packets
+	 * against 39 TX, no bus error anywhere, and DHCP never completed
+	 * (2026-12-11, RK322x). mac80211 also delivers BSS_CHANGED_TXPOWER
+	 * inside the association programming, so the command would land in the
+	 * middle of it.
+	 *
+	 * The calibration therefore happens once per ->start(), where
+	 * apply_tx_power() runs before do_iq_calib() and the command carries
+	 * whatever level is in force at that moment. A change made later only
+	 * reprograms the register: the PHY image below is updated so the next
+	 * ifup calibrates for the new power, and the gap is documented in
+	 * spec.md §4.
+	 */
+	return 0;
 }
 
 static void ssv6xxx_ng_apply_crystal_offset(struct ssv6xxx_ng_dev *d)

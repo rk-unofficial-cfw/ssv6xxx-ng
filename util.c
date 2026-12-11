@@ -557,3 +557,31 @@ bool ssv6xxx_ng_rx_desc_decrypted(const struct ssv6200_rx_desc *desc)
 	return desc->wsid != SSV6XXX_NG_RX_WSID_NONE &&
 	       !(desc->RxResult & SSV6XXX_NG_RX_RESULT_NO_CRYPTO);
 }
+
+/* ------------------------------------------------------------------------ */
+/* TX power level arithmetic                                                */
+/* ------------------------------------------------------------------------ */
+
+unsigned int ssv6xxx_ng_tx_level_for_dbm(int anchor_dbm, int target_dbm,
+					 unsigned int max_level)
+{
+	int steps;
+
+	/*
+	 * MAC80211 may hand down IEEE80211_UNSET_POWER_LEVEL (-128) when
+	 * nothing is configured; it lands below the anchor and clamps, which is
+	 * the quiet end, never an accidental maximum: only a target at or above
+	 * the anchor means level 0.
+	 */
+	if (target_dbm >= anchor_dbm)
+		return 0;
+
+	steps = (anchor_dbm - target_dbm) * 2;
+	if (steps < 0)
+		steps = 0;
+
+	if ((unsigned int)steps > max_level)
+		return max_level;
+
+	return (unsigned int)steps;
+}

@@ -397,9 +397,30 @@ struct ssv6xxx_ng_hw {
 	 * TX gain actually programmed into ADR_TX_GAIN_FACTOR by init_hw(): the
 	 * revision default (ops->def_tx_gain) with the tx_gain_gn/tx_gain_b
 	 * table rows applied. Stored so probe can log it without scanning the
-	 * patched PHY table again.
+	 * patched PHY table again. apply_tx_power() keeps it current when the
+	 * regulatory level changes at runtime.
 	 */
 	u32 tx_power_setting;
+	/*
+	 * ADR_TX_GAIN_FACTOR baseline: ops->def_tx_gain with the module
+	 * parameters applied and no regulatory level. apply_tx_power() rebuilds
+	 * the register value from this, so level 0 restores the chip's own
+	 * value bit-exactly (Z's 0x60606060 and Q's asymmetric 2/5 halves are
+	 * not expressible as one wifi_tx_gain[] row).
+	 */
+	u32 tx_gain_default;
+	/*
+	 * Regulatory level currently in effect (0 = none, the chip default is
+	 * programmed). Logged by the ifup line; the parameter indices may make
+	 * one half quieter than this.
+	 */
+	u32 tx_power_level;
+	/*
+	 * Last TX power target in dBm the driver worked from (INT_MIN = none
+	 * configured yet, the radio runs on the chip default). Reported by
+	 * get_txpower() and by the ifup line.
+	 */
+	int tx_power_dbm;
 	u32 tx_desc_len;
 	u32 rx_desc_len;
 	u32 rx_pinfo_pad;
@@ -747,6 +768,12 @@ struct ssv6xxx_ng_dev {
 
 	bool started;
 	bool registered;		/* ieee80211_register_hw() succeeded */
+	/*
+	 * set_channel() runs for every probe of a software scan: a power change
+	 * that arrives meanwhile is left to the tuning that closes the scan
+	 * instead of poking the radio between two channels.
+	 */
+	bool scanning;
 #ifdef CONFIG_DEBUG_FS
 	/*
 	 * The stats file, removed explicitly in mac80211_unregister() before
@@ -839,6 +866,11 @@ void ssv6xxx_ng_tables_free(struct ssv6xxx_ng_dev *d);
 int ssv6xxx_ng_init_mac(struct ssv6xxx_ng_dev *d);
 int ssv6xxx_ng_do_iq_calib(struct ssv6xxx_ng_dev *d);
 int ssv6xxx_ng_set_channel(struct ssv6xxx_ng_dev *d, int ch);
+/*
+ * Program the TX gain level for hw->conf.power_level. Callers hold d->lock.
+ * Returns 0 or a bus error; a failed INIT_CALI re-send is only warned about.
+ */
+int ssv6xxx_ng_apply_tx_power(struct ssv6xxx_ng_dev *d);
 int ssv6xxx_ng_rf_enable(struct ssv6xxx_ng_dev *d);
 int ssv6xxx_ng_rf_disable(struct ssv6xxx_ng_dev *d);
 int ssv6xxx_ng_update_decision_table(struct ssv6xxx_ng_dev *d);
@@ -944,6 +976,7 @@ unsigned int ssv6xxx_ng_volt_regulator(void);
 unsigned int ssv6xxx_ng_def_chan(unsigned int def);
 unsigned int ssv6xxx_ng_tx_gain_gn(void);
 unsigned int ssv6xxx_ng_tx_gain_b(void);
+unsigned int ssv6xxx_ng_tx_max_eirp_dbm(void);
 
 /* Descriptor helpers. */
 static inline struct ssv6200_tx_desc *

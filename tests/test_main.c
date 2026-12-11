@@ -107,6 +107,30 @@ static void test_fw_checksum(void)
 	free(buf);
 }
 
+static void test_tx_level(void)
+{
+	/* Anchor at the default EIRP: one level per 0.5 dB below it. */
+	CHECK_EQ(ssv6xxx_ng_tx_level_for_dbm(18, 18, 14), 0, "target = anchor");
+	CHECK_EQ(ssv6xxx_ng_tx_level_for_dbm(18, 17, 14), 2, "18 -> 17 dBm");
+	CHECK_EQ(ssv6xxx_ng_tx_level_for_dbm(18, 15, 14), 6, "18 -> 15 dBm");
+	CHECK_EQ(ssv6xxx_ng_tx_level_for_dbm(18, 11, 14), 14, "18 -> 11 dBm");
+
+	/* Above the anchor the table has nothing louder: level 0. */
+	CHECK_EQ(ssv6xxx_ng_tx_level_for_dbm(18, 20, 14), 0, "target above anchor");
+	CHECK_EQ(ssv6xxx_ng_tx_level_for_dbm(20, 30, 14), 0, "20 -> 30 dBm");
+
+	/* Below the last row: clamped to the quietest level. */
+	CHECK_EQ(ssv6xxx_ng_tx_level_for_dbm(18, -40, 14), 14, "-40 dBm clamps");
+	CHECK_EQ(ssv6xxx_ng_tx_level_for_dbm(18, 0, 14), 14, "0 dBm clamps");
+
+	/* IEEE80211_UNSET_POWER_LEVEL: the quiet end, never the loud one. */
+	CHECK_EQ(ssv6xxx_ng_tx_level_for_dbm(18, -128, 14), 14, "unset clamps");
+
+	/* max_level is honoured (the caller owns the table length). */
+	CHECK_EQ(ssv6xxx_ng_tx_level_for_dbm(18, 10, 5), 5, "max_level 5");
+	CHECK_EQ(ssv6xxx_ng_tx_level_for_dbm(18, 10, 0), 0, "max_level 0");
+}
+
 static void test_rate_mapping(void)
 {
 	/* CCK long preamble: dot11 0..3 -> hw 0..3. */
@@ -920,6 +944,7 @@ int main(int argc, char **argv)
 	test_fw_checksum();
 	test_fw_ident();
 	test_rate_mapping();
+	test_tx_level();
 	test_hdrlen();
 	test_txtime();
 	test_efuse();

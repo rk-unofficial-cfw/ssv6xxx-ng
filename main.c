@@ -49,9 +49,37 @@ static unsigned int def_chan = 6;
 module_param_named(def_chan, def_chan, uint, 0444);
 MODULE_PARM_DESC(def_chan, "Channel programmed before the first set_channel (1-14)");
 
+/*
+ * EIRP in dBm the module radiates at TX gain level 0; declared to cfg80211 as
+ * every channel's max_power. This is a statement about the radio, not a limit
+ * the driver enforces: cfg80211 applies chan->max_power = min(this, the
+ * regulatory domain's max_reg_power) (net/wireless/reg.c), so declaring more
+ * than the PA can deliver makes `iw phy` lie and lets mac80211 ask for a power
+ * the hardware never reaches. 18 dBm is a datasheet-class estimate for a
+ * 2.4 GHz part with an integrated antenna (conducted output plus antenna gain),
+ * not a measurement of this board - replace it with the module figure when
+ * there is one (spec.md §3/§4).
+ *
+ * The same number is the anchor of the dBm-to-gain-level mapping (level 0 =
+ * this power, one level = -0.5 dB), so it must stay the EIRP level 0 really
+ * produces, not an aspiration.
+ */
+static unsigned int tx_max_eirp_dbm = 18;
+module_param_named(tx_max_eirp_dbm, tx_max_eirp_dbm, uint, 0444);
+MODULE_PARM_DESC(tx_max_eirp_dbm,
+	"EIRP in dBm radiated at TX gain level 0, declared as the channels' max_power (datasheet estimate, not a measurement)");
+
+/* Declared power outside this range is a configuration mistake, not a driver
+ * capability: no 2.4 GHz domain allows more than 30 dBm EIRP and 0 dBm would
+ * tell cfg80211 the radio transmits nothing.
+ */
+#define SSV6XXX_NG_TX_MAX_EIRP_DBM_MIN 1
+#define SSV6XXX_NG_TX_MAX_EIRP_DBM_MAX 30
+
 static unsigned int tx_gain_gn;
 module_param_named(tx_gain_gn, tx_gain_gn, uint, 0444);
-MODULE_PARM_DESC(tx_gain_gn, "Index into the 2.4 GHz TX gain table, 0 = chip default");
+MODULE_PARM_DESC(tx_gain_gn,
+	"Index into the 2.4 GHz TX gain table for 11g/n (0 = loudest row, ~0.5 dB quieter per step), 0 = chip default; can only reduce the level the regulatory target allows");
 
 /*
  * A-MPDU TX aggregation and the single RX BA session. Validated on hardware:
@@ -91,7 +119,8 @@ MODULE_PARM_DESC(hw_decrypt,
 
 static unsigned int tx_gain_b;
 module_param_named(tx_gain_b, tx_gain_b, uint, 0444);
-MODULE_PARM_DESC(tx_gain_b, "Index into the 11b TX gain table, 0 = chip default");
+MODULE_PARM_DESC(tx_gain_b,
+	"As tx_gain_gn, for 11b");
 
 /*
  * High-water mark of TX IDs in flight (ADR_TRX_ID_THRESHOLD, 8-bit field;
@@ -259,6 +288,24 @@ unsigned int ssv6xxx_ng_tx_gain_b(void)
 	return tx_gain_b < ssv6xxx_ng_wifi_tx_gain_len ? tx_gain_b : 0;
 }
 
+unsigned int ssv6xxx_ng_tx_max_eirp_dbm(void)
+{
+	unsigned int eirp = tx_max_eirp_dbm;
+
+	if (eirp < SSV6XXX_NG_TX_MAX_EIRP_DBM_MIN)
+		eirp = SSV6XXX_NG_TX_MAX_EIRP_DBM_MIN;
+	else if (eirp > SSV6XXX_NG_TX_MAX_EIRP_DBM_MAX)
+		eirp = SSV6XXX_NG_TX_MAX_EIRP_DBM_MAX;
+	else
+		return eirp;
+
+	pr_warn("ssv6xxx_ng: tx_max_eirp_dbm %u out of range %u-%u, declaring %u dBm\n",
+		tx_max_eirp_dbm, SSV6XXX_NG_TX_MAX_EIRP_DBM_MIN,
+		SSV6XXX_NG_TX_MAX_EIRP_DBM_MAX, eirp);
+
+	return eirp;
+}
+
 unsigned int ssv6xxx_ng_tx_id_threshold(void)
 {
 	/* 8-bit register field, pool of SSV6200_ID_NUMBER (128) IDs. */
@@ -313,9 +360,15 @@ const struct ssv6xxx_ng_ops *ssv6xxx_ng_ops_by_identity(u32 chip_identity)
 /* Band table                                                               */
 /* ------------------------------------------------------------------------ */
 
+/*
+ * No max_power here: the declared EIRP is the tx_max_eirp_dbm parameter and
+ * ssv6xxx_ng_mac80211_alloc() patches it into the copy cfg80211 owns. A
+ * compiled-in value would be a second copy of the same statement, free to
+ * diverge from the parameter silently.
+ */
 #define SSV6XXX_NG_CHAN2G(_freq, _idx) \
 	{ .band = NL80211_BAND_2GHZ, .center_freq = (_freq), \
-	  .hw_value = (_idx), .max_power = 20 }
+	  .hw_value = (_idx) }
 
 static const struct ieee80211_channel ssv6xxx_ng_channels_2ghz[] = {
 	SSV6XXX_NG_CHAN2G(2412, 1),  SSV6XXX_NG_CHAN2G(2417, 2),
@@ -385,6 +438,7 @@ int ssv6xxx_ng_mac80211_alloc(struct ssv6xxx_ng_dev *d)
 	struct ieee80211_hw *hw = d->hw;
 	struct wiphy *wiphy = hw->wiphy;
 	struct ieee80211_sta_ht_cap *ht_cap = &d->sband.ht_cap;
+	unsigned int eirp, i;
 	int ret;
 
 	/* An unsigned long bitmap in this kernel, not a scalar. */
@@ -436,6 +490,16 @@ int ssv6xxx_ng_mac80211_alloc(struct ssv6xxx_ng_dev *d)
 		ret = -ENOMEM;
 		goto err;
 	}
+
+	/*
+	 * Declared EIRP, one value for the whole band: the module's output is
+	 * flat enough across 2.4 GHz that per-channel numbers would be made
+	 * up. cfg80211 clamps this to the regulatory domain's max_reg_power
+	 * (chan->max_power = min(orig_mpwr, max_reg_power), reg.c).
+	 */
+	eirp = ssv6xxx_ng_tx_max_eirp_dbm();
+	for (i = 0; i < ARRAY_SIZE(ssv6xxx_ng_channels_2ghz); i++)
+		d->channels[i].max_power = eirp;
 
 	d->sband.band = NL80211_BAND_2GHZ;
 	d->sband.channels = d->channels;
@@ -641,6 +705,20 @@ static int ssv6xxx_ng_start(struct ieee80211_hw *hw)
 
 	mutex_lock(&d->lock);
 
+	/*
+	 * Never bring the radio up on a channel the regulatory domain disabled.
+	 * cfg80211 marks the channel and mac80211 refuses such a chandef, but
+	 * the invariant belongs to the driver too: ->start is the one place that
+	 * programs a channel without a preceding ->config, and a DISABLED
+	 * channel means "no transmission at all".
+	 */
+	if (chan && (chan->flags & IEEE80211_CHAN_DISABLED)) {
+		dev_err(d->dev, "ssv6xxx_ng: ifup: channel %u MHz is disabled by the regulatory domain, not starting\n",
+			chan->center_freq);
+		mutex_unlock(&d->lock);
+		return -EINVAL;
+	}
+
 	dev_dbg(d->dev, "ssv6xxx_ng: ifup: start, channel %d\n", ch);
 
 	/*
@@ -703,6 +781,14 @@ static int ssv6xxx_ng_start(struct ieee80211_hw *hw)
 				      RG_PHY_MD_EN_MSK);
 	if (ret)
 		goto out;
+
+	/*
+	 * Program the TX power before calibrating: INIT_CALI ships the whole
+	 * PHY image plus the TX_SCALE defaults, so a level applied afterwards
+	 * would leave the firmware's own calibration anchored to the probe
+	 * value (d->lock is already held here).
+	 */
+	ssv6xxx_ng_apply_tx_power(d);
 
 	ret = ssv6xxx_ng_do_iq_calib(d);
 	if (ret)
@@ -775,13 +861,25 @@ static int ssv6xxx_ng_start(struct ieee80211_hw *hw)
 
 	/*
 	 * The one info-level line of ->start: the version that actually booted
-	 * (the gate above accepted it), the channel the radio is tuned to and
-	 * the bus clock it ended up on. Everything else ->start does is
-	 * per-frame or per-register detail and stays at debug level.
+	 * (the gate above accepted it), the channel the radio is tuned to, the
+	 * TX power level that came out of it and the bus clock it ended up on.
+	 * Everything else ->start does is per-frame or per-register detail and
+	 * stays at debug level.
+	 *
+	 * A plain `ip link set up` has no channel yet, so mac80211 has not
+	 * computed power_level and the radio runs on the chip default: say so
+	 * instead of printing "0 dBm", which would read as a real setting.
 	 */
-	dev_info(d->dev, "ssv6xxx_ng: ifup: done, firmware v%u, channel %d, "
-		 "bus %u Hz\n", d->fw_version, ch,
-		 ssv6xxx_ng_bus_clock(d));
+	if (d->sh.tx_power_dbm != INT_MIN)
+		dev_info(d->dev, "ssv6xxx_ng: ifup: done, firmware v%u, "
+			 "channel %d, tx power %d dBm (level %u), bus %u Hz\n",
+			 d->fw_version, ch, d->sh.tx_power_dbm,
+			 d->sh.tx_power_level, ssv6xxx_ng_bus_clock(d));
+	else
+		dev_info(d->dev, "ssv6xxx_ng: ifup: done, firmware v%u, "
+			 "channel %d, tx power unset (level %u), bus %u Hz\n",
+			 d->fw_version, ch, d->sh.tx_power_level,
+			 ssv6xxx_ng_bus_clock(d));
 
 out:
 	mutex_unlock(&d->lock);
@@ -845,6 +943,19 @@ static int ssv6xxx_ng_config(struct ieee80211_hw *hw, int radio_idx,
 	struct ssv6xxx_ng_dev *d = hw->priv;
 	struct ieee80211_channel *chan = hw->conf.chandef.chan;
 
+	/*
+	 * Never tune a channel the regulatory domain disabled: cfg80211 flags
+	 * it and mac80211 should not ask, but this is the only path that
+	 * programs the radio for a new channel and "disabled" means the driver
+	 * must not radiate there at all. Refuse before touching anything.
+	 */
+	if ((changed & IEEE80211_CONF_CHANGE_CHANNEL) && chan &&
+	    (chan->flags & IEEE80211_CHAN_DISABLED)) {
+		dev_err(d->dev, "ssv6xxx_ng: phy: channel %u MHz is disabled by the regulatory domain, not tuning\n",
+			chan->center_freq);
+		return -EINVAL;
+	}
+
 	if ((changed & IEEE80211_CONF_CHANGE_CHANNEL) && chan && d->started) {
 		if (!d->cur_channel ||
 		    d->cur_channel->hw_value != chan->hw_value) {
@@ -853,6 +964,22 @@ static int ssv6xxx_ng_config(struct ieee80211_hw *hw, int radio_idx,
 			d->cur_channel = chan;
 			mutex_unlock(&d->lock);
 		}
+	}
+
+	/*
+	 * Power without a channel change: reprogram ADR_TX_GAIN_FACTOR only, no
+	 * retuning (set_channel() already ended with its own apply, so a
+	 * combined change costs a second no-op call here).
+	 *
+	 * This is the hw-wide level. `iw dev wlan0 set txpower` does not come
+	 * through here: with NL80211_FEATURE_VIF_TXPOWER mac80211 stores it per
+	 * vif and defers hw->conf.power_level to the next channel change, so
+	 * that path is BSS_CHANGED_TXPOWER in bss_info_changed().
+	 */
+	if ((changed & IEEE80211_CONF_CHANGE_POWER) && d->started) {
+		mutex_lock(&d->lock);
+		ssv6xxx_ng_apply_tx_power(d);
+		mutex_unlock(&d->lock);
 	}
 
 	return 0;
@@ -933,6 +1060,25 @@ static void ssv6xxx_ng_bss_info_changed(struct ieee80211_hw *hw,
 		dev_dbg(d->dev, "ssv6xxx_ng: mac: assoc %d aid %u\n",
 			vif->cfg.assoc, vif->cfg.aid);
 	}
+
+	/*
+	 * `iw dev wlan0 set txpower`: mac80211 recomputes the vif's own level
+	 * and notifies here, but leaves hw->conf.power_level until the next
+	 * channel change, so this is the only hook that sees the setting.
+	 * During a software scan every probe is a set_channel() and the tuning
+	 * that closes the scan applies the new level anyway (apply_tx_power()
+	 * reads the vif level), so nothing is poked between two channels.
+	 *
+	 * Last in the handler on purpose: mac80211 sends BSS_CHANGED_TXPOWER
+	 * together with the association programming, and the BSSID/slot setup
+	 * above must not queue behind an SDIO round trip. Note that
+	 * apply_tx_power() refuses to re-send INIT_CALI while associated.
+	 */
+	if ((changed & BSS_CHANGED_TXPOWER) && d->started && !d->scanning) {
+		mutex_lock(&d->lock);
+		ssv6xxx_ng_apply_tx_power(d);
+		mutex_unlock(&d->lock);
+	}
 }
 
 static int ssv6xxx_ng_conf_tx(struct ieee80211_hw *hw,
@@ -974,6 +1120,7 @@ static void ssv6xxx_ng_sw_scan_start(struct ieee80211_hw *hw,
 
 	d->scan_cca = cca;
 	d->scan_cca1 = cca1;
+	d->scanning = true;
 
 	dev_dbg(d->dev, "ssv6xxx_ng: phy: scan start\n");
 }
@@ -985,8 +1132,29 @@ static void ssv6xxx_ng_sw_scan_complete(struct ieee80211_hw *hw,
 
 	ssv6xxx_ng_write_reg(d, ADR_RX_11B_CCA_CONTROL, d->scan_cca);
 	ssv6xxx_ng_write_reg(d, ADR_RX_11B_CCA_1, d->scan_cca1);
+	d->scanning = false;
 
 	dev_dbg(d->dev, "ssv6xxx_ng: phy: scan complete\n");
+}
+
+/*
+ * What the driver programmed, not a measurement: the dBm value comes from the
+ * `tx_max_eirp_dbm` anchor the gain level was derived from, so it is nominal
+ * (spec.md §4). INT_MIN means no target was ever configured and the radio runs
+ * on the chip default: report what mac80211 itself believes in that case.
+ */
+static int ssv6xxx_ng_get_txpower(struct ieee80211_hw *hw,
+				  struct ieee80211_vif *vif,
+				  unsigned int link_id, int *dbm)
+{
+	struct ssv6xxx_ng_dev *d = hw->priv;
+
+	if (d->sh.tx_power_dbm == INT_MIN)
+		*dbm = d->hw->conf.power_level;
+	else
+		*dbm = d->sh.tx_power_dbm;
+
+	return 0;
 }
 
 /*
@@ -1184,6 +1352,7 @@ const struct ieee80211_ops ssv6xxx_ng_ops_template = {
 	/* Installed unconditionally; the caps gate every action. */
 	.ampdu_action = ssv6xxx_ng_ampdu_action,
 	.get_tsf = ssv6xxx_ng_get_tsf,
+	.get_txpower = ssv6xxx_ng_get_txpower,
 	/* Channel contexts: mandatory in this kernel for a non-MLO driver. */
 	.add_chanctx = ieee80211_emulate_add_chanctx,
 	.remove_chanctx = ieee80211_emulate_remove_chanctx,

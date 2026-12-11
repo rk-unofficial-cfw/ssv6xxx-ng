@@ -318,4 +318,19 @@ u16 ssv6xxx_ng_parse_efuse(const u8 *map, size_t len,
 /* Copy a MAC and bump/drop the last octet so the pair stays unique. */
 void ssv6xxx_ng_addr_increase_copy(u8 *dst, const u8 *src);
 
+/* ------------------------------------------------------------------------ */
+/* TX power level arithmetic                                                */
+/* ------------------------------------------------------------------------ */
+
+#define SSV6XXX_NG_TX_LEVEL_MAX	14
+
+/*
+ * Index into wifi_tx_gain[] for a target EIRP: level 0 is the anchor power,
+ * every step is -0.5 dB (vendor script/sta.cfg.template). A target at or above
+ * the anchor stays at level 0, anything below is rounded to the nearest step
+ * and clamped to @max_level.
+ */
+unsigned int ssv6xxx_ng_tx_level_for_dbm(int anchor_dbm, int target_dbm,
+					 unsigned int max_level);
+
 #endif /* _SSV6XXX_NG_UTIL_H_ */

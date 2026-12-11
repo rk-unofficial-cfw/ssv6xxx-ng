@@ -1075,10 +1075,10 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 	}
 
 	tx_power = d->sh.tx_power_setting;
-	dev_info(d->dev, "ssv6xxx_ng: phy: crystal %u MHz, %s regulator, "
-		 "TX gain gn/b %u/%u%s, TX_SCALE 11b 0x%02x 11b_0d5 0x%02x "
-		 "11g 0x%02x 11g_0d5 0x%02x, default channel %u\n",
-		 crystal,
+	dev_info(d->dev, "ssv6xxx_ng: phy: crystal %u MHz, declared EIRP %u dBm, "
+		 "%s regulator, TX gain gn/b %u/%u%s, TX_SCALE 11b 0x%02x "
+		 "11b_0d5 0x%02x 11g 0x%02x 11g_0d5 0x%02x, default channel %u\n",
+		 crystal, ssv6xxx_ng_tx_max_eirp_dbm(),
 		 d->sh.cfg.volt_regulator == SSV6XXX_VOLT_DCDC_CONVERT ?
 		 "DCDC" : "LDO",
 		 d->sh.cfg.wifi_tx_gain_level_gn,
