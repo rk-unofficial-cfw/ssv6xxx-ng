@@ -23,8 +23,19 @@ static int ssv6xxx_ng_stats_show(struct seq_file *m, void *unused)
 
 	seq_printf(m, "cmd52 %lld\n", atomic64_read(&s->cmd52));
 	seq_printf(m, "cmd53_reg %lld\n", atomic64_read(&s->cmd53_reg));
+	seq_printf(m, "cmd53_sram %lld\n", atomic64_read(&s->cmd53_sram));
 	seq_printf(m, "cmd53_tx %lld\n", atomic64_read(&s->cmd53_tx));
 	seq_printf(m, "cmd53_rx %lld\n", atomic64_read(&s->cmd53_rx));
+	/*
+	 * The five counters above are per request, so their sum is the number
+	 * of mmc requests the driver issued - the quantity /proc/interrupts
+	 * counts and the one the per-frame cost is made of. Derived here
+	 * rather than counted, so it cannot drift out of step with them.
+	 */
+	seq_printf(m, "sdio_req %lld\n",
+		   atomic64_read(&s->cmd52) + atomic64_read(&s->cmd53_reg) +
+		   atomic64_read(&s->cmd53_sram) + atomic64_read(&s->cmd53_tx) +
+		   atomic64_read(&s->cmd53_rx));
 	seq_printf(m, "bytes_tx %lld\n", atomic64_read(&s->bytes_tx));
 	seq_printf(m, "bytes_rx %lld\n", atomic64_read(&s->bytes_rx));
 	seq_printf(m, "tx_frames %lld\n", atomic64_read(&s->tx_frames));
@@ -61,6 +72,12 @@ static int ssv6xxx_ng_stats_show(struct seq_file *m, void *unused)
 	seq_printf(m, "rx_work_ns %lld\n", atomic64_read(&s->rx_work_ns));
 	seq_printf(m, "rx_deliver_ns %lld\n", atomic64_read(&s->rx_deliver_ns));
 	seq_printf(m, "tx_work_ns %lld\n", atomic64_read(&s->tx_work_ns));
+	seq_printf(m, "hci_rounds %lld\n", atomic64_read(&s->hci_rounds));
+	seq_printf(m, "hci_round_ns %lld\n", atomic64_read(&s->hci_round_ns));
+	seq_printf(m, "isr_calls %lld\n", atomic64_read(&s->isr_calls));
+	seq_printf(m, "isr_rx %lld\n", atomic64_read(&s->isr_rx));
+	seq_printf(m, "isr_resource_low %lld\n",
+		   atomic64_read(&s->isr_resource_low));
 	seq_printf(m, "reg_err %lld\n", atomic64_read(&s->reg_err));
 	seq_printf(m, "byte_err %lld\n", atomic64_read(&s->byte_err));
 	seq_printf(m, "sram_err %lld\n", atomic64_read(&s->sram_err));

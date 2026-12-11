@@ -663,10 +663,9 @@ void ssv6xxx_ng_rx_work(struct work_struct *work)
 	mutex_lock(&d->rx_mutex);
 
 	/*
-	 * Only drain frames the firmware has announced as ready: INT_STATUS
-	 * and the staged length in one snapshot (CMD52 only: the Fn1
-	 * registers are in the CCCR/FBR region, where the SDIO spec allows
-	 * no CMD53 - measured on hardware, 2025).
+	 * Only drain frames the firmware has announced as ready: the gate and
+	 * the staged length come from one register read
+	 * (ssv6xxx_ng_rx_peek_status(), spec.md §5.1).
 	 */
 	ret = ssv6xxx_ng_rx_peek_status(d, &status, &staged);
 	if (ret || !(status & SSV6XXX_NG_INT_RX)) {

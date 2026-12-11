@@ -16,9 +16,12 @@
  *                      REG_Fn1_STATUS, CMD53 the payload to the data window,
  *                      drop REG_Fn1_STATUS;
  *   - a frame is a length-prefixed CMD53 of sdio_align_size() bytes, its
- *     length peeked from CARD_PKT_LEN_0/1 together with INT_STATUS (CMD52
- *     only: the Fn1 registers live in the CCCR/FBR region, where the SDIO
- *     spec allows no CMD53 - measured on hardware, 2025).
+ *     length and its ready gate coming from one read of
+ *     ADR_SYSTEM_INFORMATION_REG (bits 0-15 length, bit 16 gate). The same
+ *     values are single bytes at Fn1 0x10/0x11 and 0x08, which is how the
+ *     vendor reads them; a single CMD53 over that span is impossible on this
+ *     chip (-110 in every form) and three CMD52s cost one request more than
+ *     the register read.
  *
  * Copyright (c) 2024 ssv6xxx-ng contributors
  */
@@ -41,6 +44,32 @@
 #include "phy_tables.h"
 #include "efuse.h"
 #include "sdio.h"
+
+/* ------------------------------------------------------------------------ */
+/* Byte access to function registers (CCCR / FBR space)                     */
+/* ------------------------------------------------------------------------ */
+
+/*
+ * The byte primitive: one CMD52, counted here so that no path can emit an
+ * uncounted one. Callers that already hold the host use these directly (the
+ * RX snapshot, the SRAM write sequence); the two claiming accessors below are
+ * wrappers around them. Counting at this level is not cosmetic: the RX
+ * snapshot used to call sdio_readb() itself, so every drain of every frame
+ * looked three requests cheaper than it was, and the requests-per-frame
+ * arithmetic built on it was wrong (spec.md §5.1).
+ */
+static u8 ssv6xxx_ng_sdio_readb_nc(struct ssv6xxx_ng_dev *d, u8 reg, int *err)
+{
+	SSV6XXX_NG_STAT_INC(d, cmd52);
+	return sdio_readb(d->func, reg, err);
+}
+
+static void ssv6xxx_ng_sdio_writeb_nc(struct ssv6xxx_ng_dev *d, u8 reg, u8 val,
+				      int *err)
+{
+	SSV6XXX_NG_STAT_INC(d, cmd52);
+	sdio_writeb(d->func, val, reg, err);
+}
 
 /* ------------------------------------------------------------------------ */
 /* Register access                                                          */
@@ -70,7 +99,13 @@ int ssv6xxx_ng_read_reg(struct ssv6xxx_ng_dev *d, u32 addr, u32 *val)
 
 	ssv6xxx_ng_reg_encode(buf, addr, 0);
 
-	SSV6XXX_NG_STAT_INC(d, cmd53_reg);
+	/*
+	 * Two CMD53s, and the counter is per request: the address goes out,
+	 * then the value comes back. It used to be incremented once per
+	 * read_reg(), which made every reader of /stats undercount the bus
+	 * by exactly the number of register reads (spec.md §5.1).
+	 */
+	SSV6XXX_NG_STAT_ADD(d, cmd53_reg, 2);
 	sdio_claim_host(func);
 	ret = sdio_memcpy_toio(func, d->reg_io_port, buf, 4);
 	if (ret) {
@@ -109,6 +144,7 @@ int ssv6xxx_ng_write_reg(struct ssv6xxx_ng_dev *d, u32 addr, u32 val)
 
 	ssv6xxx_ng_reg_encode(buf, addr, val);
 
+	SSV6XXX_NG_STAT_INC(d, cmd53_reg);
 	sdio_claim_host(func);
 	ret = sdio_memcpy_toio(func, d->reg_io_port, buf, 8);
 	sdio_release_host(func);
@@ -155,6 +191,7 @@ int ssv6xxx_ng_write_zero_block(struct ssv6xxx_ng_dev *d, u32 addr, u32 size)
 	sdio_claim_host(func);
 	for (off = 0; off < size; off += 4) {
 		ssv6xxx_ng_reg_encode(buf, addr + off, 0);
+		SSV6XXX_NG_STAT_INC(d, cmd53_reg);
 		ret = sdio_memcpy_toio(func, d->reg_io_port, buf, 8);
 		if (ret)
 			break;
@@ -204,7 +241,7 @@ int ssv6xxx_ng_write_sram(struct ssv6xxx_ng_dev *d, u32 addr, const u8 *data,
 
 	sdio_claim_host(func);
 
-	sdio_writeb(func, 0x2, SSV6XXX_NG_REG_FN1_STATUS, &ret);
+	ssv6xxx_ng_sdio_writeb_nc(d, SSV6XXX_NG_REG_FN1_STATUS, 0x2, &ret);
 	if (ret) {
 		dev_err(d->dev, "sram 0x%08x: status raise failed %d\n",
 			addr, ret);
@@ -212,6 +249,7 @@ int ssv6xxx_ng_write_sram(struct ssv6xxx_ng_dev *d, u32 addr, const u8 *data,
 		goto out;
 	}
 
+	SSV6XXX_NG_STAT_INC(d, cmd53_sram);
 	ret = sdio_memcpy_toio(func, d->data_io_port, (void *)data, size);
 	if (ret) {
 		int drop_err = 0;
@@ -225,7 +263,8 @@ int ssv6xxx_ng_write_sram(struct ssv6xxx_ng_dev *d, u32 addr, const u8 *data,
 		 * with it already asserted. Best effort - the payload error is
 		 * what the caller has to see.
 		 */
-		sdio_writeb(func, 0, SSV6XXX_NG_REG_FN1_STATUS, &drop_err);
+		ssv6xxx_ng_sdio_writeb_nc(d, SSV6XXX_NG_REG_FN1_STATUS, 0,
+					  &drop_err);
 		if (drop_err) {
 			dev_err(d->dev, "sram 0x%08x: status drop after "
 				"failure failed %d\n", addr, drop_err);
@@ -234,7 +273,7 @@ int ssv6xxx_ng_write_sram(struct ssv6xxx_ng_dev *d, u32 addr, const u8 *data,
 		goto out;
 	}
 
-	sdio_writeb(func, 0, SSV6XXX_NG_REG_FN1_STATUS, &ret);
+	ssv6xxx_ng_sdio_writeb_nc(d, SSV6XXX_NG_REG_FN1_STATUS, 0, &ret);
 	if (ret) {
 		dev_err(d->dev, "sram 0x%08x: status drop failed %d\n",
 			addr, ret);
@@ -250,7 +289,7 @@ out:
 }
 
 /* ------------------------------------------------------------------------ */
-/* Byte access to function registers (CCCR / FBR space)                     */
+/* Byte access: claiming wrappers (CCCR / FBR space)                        */
 /* ------------------------------------------------------------------------ */
 
 static int ssv6xxx_ng_sdio_readb(struct ssv6xxx_ng_dev *d, u8 reg, u8 *val)
@@ -259,9 +298,8 @@ static int ssv6xxx_ng_sdio_readb(struct ssv6xxx_ng_dev *d, u8 reg, u8 *val)
 	int ret;
 	u8 v;
 
-	SSV6XXX_NG_STAT_INC(d, cmd52);
 	sdio_claim_host(func);
-	v = sdio_readb(func, reg, &ret);
+	v = ssv6xxx_ng_sdio_readb_nc(d, reg, &ret);
 	sdio_release_host(func);
 
 	if (ret) {
@@ -284,9 +322,8 @@ static int ssv6xxx_ng_sdio_writeb(struct ssv6xxx_ng_dev *d, u8 reg, u8 val)
 	struct sdio_func *func = d->func;
 	int ret;
 
-	SSV6XXX_NG_STAT_INC(d, cmd52);
 	sdio_claim_host(func);
-	sdio_writeb(func, val, reg, &ret);
+	ssv6xxx_ng_sdio_writeb_nc(d, reg, val, &ret);
 	sdio_release_host(func);
 
 	if (ret) {
@@ -325,9 +362,15 @@ int ssv6xxx_ng_bus_write(struct ssv6xxx_ng_dev *d, const void *buf, size_t len)
 
 	sdio_claim_host(func);
 	writesize = sdio_align_size(func, len);
-	SSV6XXX_NG_STAT_INC(d, cmd53_tx);
-	SSV6XXX_NG_STAT_ADD(d, bytes_tx, writesize);
 	do {
+		/*
+		 * Counted per attempt, not per call: a retry is a second
+		 * request on the bus and a second write of the same bytes,
+		 * so both counters describe bus load only if they move with
+		 * the loop.
+		 */
+		SSV6XXX_NG_STAT_INC(d, cmd53_tx);
+		SSV6XXX_NG_STAT_ADD(d, bytes_tx, writesize);
 		ret = sdio_memcpy_toio(func, d->data_io_port, (void *)buf,
 				       writesize);
 		if (ret == -EILSEQ || ret == -ETIMEDOUT) {
@@ -385,42 +428,45 @@ int ssv6xxx_ng_bus_write_skb(struct ssv6xxx_ng_dev *d, struct sk_buff *skb)
 }
 
 /*
- * One snapshot of the RX drain inputs: INT_STATUS and CARD_PKT_LEN. Both are
- * CMD52 only: they live in the CCCR/FBR region (0x00-0x1ff) where the SDIO
- * spec allows no CMD53 - measured on hardware, a CMD53 there times out
- * (-110, 2025) while the data/register windows at 0x10000/0x10020 accept it.
- * One host claim for the whole snapshot (perf-plan.md item 4b): the three
- * CMD52s used to ride in three separate claim/release pairs - two mutex
- * round trips per frame drained. When the caller already holds the host
- * (the RX drain claims for its whole batch, item 4a) the claim here is only
- * a counter bump.
+ * One snapshot of the RX drain inputs: the staged length and the RX gate, from
+ * one 32-bit read of ADR_SYSTEM_INFORMATION_REG through the register window
+ * (bits 0-15 length, bit 16 gate). Two requests - the address write and the data
+ * read - under one host claim, which the caller (the RX drain, holding the host
+ * for its whole batch) makes a counter bump.
+ *
+ * The two alternatives were measured and closed (spec.md §5.1):
+ *
+ *  - three CMD52s - INT_STATUS at 0x08 plus the two CARD_PKT_LEN bytes at
+ *    0x10/0x11, which is what the vendor reads - is what this replaced: 3 of the
+ *    4.4 bus requests a received frame cost, ~105 us of its ~218 us;
+ *  - one CMD53 over the same span (10 bytes, since the length sits 8 past the
+ *    status) times out (-110) in every form - incrementing, fixed address, 10
+ *    bytes, 2 bytes, a single byte - so the Fn1 byte registers answer no
+ *    IO_RW_EXTENDED at all.
+ *
+ * The register fields, by contrast, are defined by the vendor's generated headers
+ * (GET_RX_PACKET_LENGTH2, RX_INT1) and read by no vendor code, which is why they
+ * were compared against the byte reads on every snapshot of a measured session
+ * before this became the only path: 54132 snapshots, zero disagreements, exactly
+ * one per frame plus one per drain run.
  */
+
 int ssv6xxx_ng_rx_peek_status(struct ssv6xxx_ng_dev *d, u8 *status, u16 *len)
 {
-	struct sdio_func *func = d->func;
-	u8 lo = 0, hi = 0;
+	u32 val = 0;
 	int ret;
 
 	*status = 0;
 	*len = 0;
 
-	sdio_claim_host(func);
-	*status = sdio_readb(func, SSV6XXX_NG_REG_INT_STATUS, &ret);
-	if (!ret)
-		lo = sdio_readb(func, SSV6XXX_NG_REG_CARD_PKT_LEN_0, &ret);
-	if (!ret)
-		hi = sdio_readb(func, SSV6XXX_NG_REG_CARD_PKT_LEN_1, &ret);
-	sdio_release_host(func);
-
-	if (ret) {
-		*status = 0;
-		*len = 0;
-		SSV6XXX_NG_BUS_ERR(d, byte_err);
+	ret = ssv6xxx_ng_read_reg(d, ADR_SYSTEM_INFORMATION_REG, &val);
+	if (ret)
 		return ret;
-	}
 
-	SSV6XXX_NG_BUS_OK(d);
-	*len = (u16)lo | ((u16)hi << 8);
+	*len = val & SSV6XXX_NG_SYSINFO_RX_LEN_MASK;
+	if (val & SSV6XXX_NG_SYSINFO_RX_INT)
+		*status = SSV6XXX_NG_INT_RX;
+
 	return 0;
 }
 
@@ -537,6 +583,12 @@ int ssv6xxx_ng_irq_trigger(struct ssv6xxx_ng_dev *d)
  * the queues are empty - without that routing a latched RESOURCE_LOW keeps
  * DAT1 asserted and the ISR re-fires forever doing nothing).
  * Actual SDIO reads/writes and every mac80211 call stay on the workqueues.
+ *
+ * The three counters are the measurement of that re-firing: isr_calls is one
+ * per status read here, isr_rx/isr_resource_low one per source seen asserted.
+ * isr_calls / rx_frames is what a per-frame assert looks like (and anything
+ * above it is the handler re-entering on a source nobody has masked yet,
+ * each entry costing one CMD52 and a queue_work()).
  */
 static void ssv6xxx_ng_sdio_isr(struct sdio_func *func)
 {
@@ -547,6 +599,7 @@ static void ssv6xxx_ng_sdio_isr(struct sdio_func *func)
 	if (!d || !d->started || !d->wq)
 		return;
 
+	SSV6XXX_NG_STAT_INC(d, isr_calls);
 	ret = ssv6xxx_ng_irq_getstatus(d, &status);
 	if (ret) {
 		dev_err_ratelimited(&func->dev, "ssv6xxx_ng: sdio: isr: status "
@@ -557,10 +610,14 @@ static void ssv6xxx_ng_sdio_isr(struct sdio_func *func)
 	dev_dbg_ratelimited(&func->dev, "ssv6xxx_ng: sdio: isr status 0x%02x\n",
 			    status);
 
-	if (status & SSV6XXX_NG_INT_RX)
+	if (status & SSV6XXX_NG_INT_RX) {
+		SSV6XXX_NG_STAT_INC(d, isr_rx);
 		ssv6xxx_ng_rx_queue(d);
-	if (status & SSV6XXX_NG_INT_RESOURCE_LOW)
+	}
+	if (status & SSV6XXX_NG_INT_RESOURCE_LOW) {
+		SSV6XXX_NG_STAT_INC(d, isr_resource_low);
 		queue_work(d->tx_wq, &d->hci_kick_work);
+	}
 }
 
 int ssv6xxx_ng_irq_claim(struct ssv6xxx_ng_dev *d)
@@ -611,7 +668,9 @@ void ssv6xxx_ng_irq_release(struct ssv6xxx_ng_dev *d)
 
 /*
  * Vendor ssv6xxx_do_sdio_wakeup(): pulse REG_PMU_WAKEUP (0x01, 10 ms, 0x00).
- * Takes the func, not the device: probe calls it before the device exists.
+ * Takes the func, not the device: probe calls it before the device exists,
+ * which is why these two CMD52s stay outside the cmd52 counter - the /stats
+ * request arithmetic describes the running interface, not probe.
  */
 static int ssv6xxx_ng_sdio_pmu_wakeup(struct sdio_func *func)
 {
@@ -882,6 +941,15 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 		goto err_free_hw;
 	}
 
+	/*
+	 * One request per transfer, the invariant the per-request counters are
+	 * read with (§5.1): nothing this driver moves exceeds the 511-block
+	 * cap of IO_RW_EXTENDED, so sdio_io_rw_ext_helper() never splits a
+	 * call into two requests and a counter increment is one request.
+	 */
+	BUILD_BUG_ON(SSV6XXX_NG_FW_BLOCK_SIZE / SSV6XXX_NG_DEF_BLOCK_SIZE > 511);
+	BUILD_BUG_ON(SSV6XXX_NG_MAX_FRAME_SIZE / SSV6XXX_NG_DEF_BLOCK_SIZE > 511);
+
 	sdio_claim_host(func);
 	ret = sdio_set_block_size(func, SSV6XXX_NG_DEF_BLOCK_SIZE);
 	sdio_release_host(func);
@@ -1048,7 +1116,20 @@ static int ssv6xxx_ng_probe(struct sdio_func *func,
 		goto err_mac80211;
 	}
 
-	d->rx_wq = alloc_workqueue(SSV6XXX_NG_DRV_NAME "-rx", WQ_UNBOUND, 1);
+	/*
+	 * The RX read stage runs at high priority: measured 2026-12-11 on
+	 * hardware, `rx_work` waits 927 us on average between `queue_work()`
+	 * and its first SDIO read (`rx_wq_lat_ns / rx_wq_lat_n`) - 1.93 s of a
+	 * 10 s run spent not reading a card that has frames staged. The queue
+	 * is dedicated and single-threaded, so that wait is worker wake-up
+	 * latency, exactly what the higher nice cuts (mt76 instead runs a
+	 * low-priority RT kthread for the same reason). Not applied to the TX
+	 * drain: its rounds are mostly the firmware's resource doorbell and
+	 * their 1.4 ms is spent waiting for the RX claim, which a higher
+	 * priority would only invert into RX waiting for TX.
+	 */
+	d->rx_wq = alloc_workqueue(SSV6XXX_NG_DRV_NAME "-rx",
+				   WQ_UNBOUND | WQ_HIGHPRI, 1);
 	if (!d->rx_wq) {
 		ret = -ENOMEM;
 		goto err_wq;

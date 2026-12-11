@@ -49,7 +49,7 @@ Every step names the function and file that implements it.
 | 11 | Static config from the module parameters (`hw_caps`, `def_chan`, `crystal_type`, `volt_regulator`, TX gain levels) | `ssv6xxx_ng_config_init()` (in `main.c`) |
 | 12 | `init_hw` (ends with the info-level `phy:` summary: crystal, regulator, TX gain level and the four `TX_SCALE` bytes of `ADR_TX_GAIN_FACTOR`, `def_chan`): descriptor lengths, `rx_pinfo_pad=4`, `tx_page_available=126`, `tx_page_free=126`, `ampdu_divider=2`; install the revision's `ch_cfg` rows; copy Z's PHY info head; apply the revision RF patch; crystal type, crystal offset, TX gain, regulator patches (all on the device's own copy of the tables, §7.20); write the RF table; `ADR_PHY_EN_1=0`; PLL reset; write the PHY table; bus sanity write/read `0xEAAAAAAA`; GPIO/pin/clock registers; tune `def_chan`; enable the PHY engines | `ssv6xxx_ng_init_hw()` (in `init.c`) |
 | 13 | `init_mac`: A-MPDU delimiter CRC auto-check (`ADR_MTX_MISC_EN` bit 5, read back, only with `SSV6200_HW_CAP_AMPDU_TX`), MAC soft reset (bounded 10 000 reads), AIFSN, `ADR_HCI_TX_RX_INFO_SIZE`, MMU/MRX watchdog/ID thresholds, TSF enable, packet buffers for `SSV_RC_MAX_STA` WSIDs (+ the 8×256-byte allocator probe), zero the per-WSID security blocks, `ADR_SCRT_SET` PN ID, PHY info tables 39/39/8 with read-back confirmation, `ADR_INFO_*`, `ADR_GLBLE_SET`, STA MAC/BSSID, trap reasons, WSID0/1, RX flow routes, replay-ignore, decision table (16+9 entries, confirmed), `OP_MODE_STA`, `ADR_SDIO_MASK=0xfffe1fff`, TX low-threshold trigger | `ssv6xxx_ng_init_mac()` (in `init.c`) |
-| 14 | Three workqueues: the ordered `d->wq` (`alloc_ordered_workqueue` — every mac80211 delivery runs here one item at a time), the RX read `d->rx_wq` and the TX drain `d->tx_wq` (each `alloc_workqueue(WQ_UNBOUND, max_active 1)` — the SDIO-side stages, which overlap the delivery and each other instead of queuing behind either); HCI queues, TX queues, RX stages, A-MPDU state (`ampdu_mutex`, `ampdu_work` unarmed) | `ssv6xxx_ng_hci_alloc()`, `ssv6xxx_ng_tx_alloc()`, `ssv6xxx_ng_rx_alloc()`, `ssv6xxx_ng_ampdu_init()` |
+| 14 | Three workqueues: the ordered `d->wq` (`alloc_ordered_workqueue` — every mac80211 delivery runs here one item at a time), the RX read `d->rx_wq` (`WQ_UNBOUND \| WQ_HIGHPRI`, max_active 1 — measured wake-up latency, §5.5) and the TX drain `d->tx_wq` (`WQ_UNBOUND`, max_active 1) — the SDIO-side stages, which overlap the delivery and each other instead of queuing behind either; HCI queues, TX queues, RX stages, A-MPDU state (`ampdu_mutex`, `ampdu_work` unarmed) | `ssv6xxx_ng_hci_alloc()`, `ssv6xxx_ng_tx_alloc()`, `ssv6xxx_ng_rx_alloc()`, `ssv6xxx_ng_ampdu_init()` |
 | 15 | Band/rate/HT tables and `ieee80211_register_hw()`, **last**: nothing in userspace can raise the interface before this returns | `ssv6xxx_ng_mac80211_alloc()` (in `main.c`) |
 
 As in the vendor (`ssv6xxx_init_device()`: `ssv6xxx_init_hw()` then
@@ -232,10 +232,80 @@ MAC resolution order: `mac` parameter → efuse → vendor default
 | register block write | `ssv6xxx_ng_write_zero_block()`: the same 8-byte CMD53 per word, but under **one** host claim. Used by `init_mac()` to wipe the 560-byte security block of each WSID (8 × 140 words): one outermost claim is not free (`pm_runtime_get_sync()` on the 0→1 transition, `pm_runtime_put_autosuspend()` on the way back), and since `init_mac()` runs on every `->start` that was 1120 claim/release round trips per ifup. Logging is one line per block at debug level, not per word |
 | SRAM write | `0xc0000860 = addr`, `REG_Fn1_STATUS = 2`, CMD53 payload to the data window, `REG_Fn1_STATUS = 0` |
 | frame write | `sdio_align_size()` then CMD53 to the data window; `-EILSEQ`/`-ETIMEDOUT` retried once. The transfer moves the *aligned* size, so frames go through `ssv6xxx_ng_bus_write_skb()`: the tailroom is zero-filled to that size and trimmed back afterwards, instead of letting the DMA read up to one block past `skb->data` (the card takes the length from the descriptor and discards the pad). The vendor transfers the aligned size straight from the caller's buffer (`hwif/sdio/sdio.c:727-758`) and only bounces when the pointer is not 4-byte aligned: **that 4-byte bounce (`CONFIG_FW_ALIGNMENT_CHECK`) is deliberately not ported** — mac80211 hands frames over at `2 mod 4`, the driver works on hardware with them, and the bounce would copy every single MPDU (≤2048 bytes in the vendor's `dmaSkb`). Revisit if TX starts returning `-EILSEQ` |
-| frame read | peek: `INT_STATUS` and the 2-byte length from `REG_CARD_PKT_LEN_0/1` (does not consume the staged frame), one logical snapshot (`ssv6xxx_ng_rx_peek_status()`), `sdio_align_size()`; then `ssv6xxx_ng_bus_read_frame()` CMD53s the aligned size **straight into the caller's buffer** — a freshly allocated skb for data frames, so the SDIO transfer is the only copy. All Fn1-register access is CMD52 only: the registers live in the CCCR/FBR region (0x00–0x1ff) where the SDIO spec allows no CMD53 — measured on hardware, a CMD53 there times out (−110, 2025) while the data/register windows at 0x10000/0x10020 accept it. Both length bytes are always read: a zero low byte is ambiguous (no staged frame, **or** a frame of exactly 256·k bytes — a conditional second read would stall the queue on those). Frames larger than the RX buffer are consumed into a scratch buffer and discarded (`ssv6xxx_ng_bus_read_discard()`) |
+| frame read | peek: the gate and the 2-byte staged length in one atomic 32-bit register read, `ADR_SYSTEM_INFORMATION_REG` (does not consume the staged frame), `ssv6xxx_ng_rx_peek_status()`, `sdio_align_size()`; then `ssv6xxx_ng_bus_read_frame()` CMD53s the aligned size **straight into the caller's buffer** — a freshly allocated skb for data frames, so the SDIO transfer is the only copy. Both inputs - the gate and the staged length - come from **one 32-bit read of
+`ADR_SYSTEM_INFORMATION_REG`** through the register window (bits 0-15 length, bit
+16 gate): an address write plus a data read, so 2 requests instead of the 3 CMD52s
+the vendor spends on `INT_STATUS` plus `CARD_PKT_LEN_0/1` (§5.1 has the measurement
+and why the one-CMD53 forms are impossible on this part). Both length bytes are always read: a zero low byte is ambiguous (no staged frame, **or** a frame of exactly 256·k bytes — a conditional second read would stall the queue on those). Frames larger than the RX buffer are consumed into a scratch buffer and discarded (`ssv6xxx_ng_bus_read_discard()`) |
 | interrupt | `sdio_claim_irq(ssv6xxx_ng_sdio_isr)` in `hci_start()`, `sdio_release_irq()` in `hci_stop()`. The handler runs in the SDIO IRQ thread (host claimed, SDIO I/O may sleep, as the vendor ISR which drains both sources inline): it reads `REG_INT_STATUS` once and routes the enabled sources — `INT_RX` queues `rx_work`, `RESOURCE_LOW` queues `hci_kick_work` on `d->tx_wq` (the TX drain for resource-starved leftovers; the vendor runs `_do_tx()` inline in the ISR thread, the shipped build has no `ENABLE_WAKE_IO_ISR_WHEN_HCI_ENQUEUE` so there the firmware assert is the only TX kick, while here every `hci_enqueue()` kicks its own drain too). No mac80211 call and no SDIO write in IRQ context. Without the TX routing a latched `RESOURCE_LOW` keeps DAT1 asserted and the ISR re-fires (~30 ms cadence) doing nothing — seen on hardware, 2025. `REG_INT_MASK` writes are cached: an idempotent write (the register already holds the value) is skipped. The resource-low bit is now decided **once** per drain round, in `hci_do_tx()`'s tail: armed when the round leaves frames queued (the firmware then asserts as it frees pages) and masked off when the queues are empty. `hci_work()` no longer re-arms it before draining, which used to cost a second cached write plus a second `hci_mutex` acquisition per TX kick. Arming after the drain is not too late: the firmware's assert is latched in `REG_INT_STATUS` and lands as soon as the mask allows it. The cache is invalidated in `hci_start()` (after a firmware download the Fn1 registers may have been reset) and in `interface_reset()`, both under `hci_mutex` like every other accessor. Like the vendor, the HCI-level `int_mask` bookkeeping counts **enabled** bits; the complement (register bit 1 = masked) is applied exactly once, in `ssv6xxx_ng_irq_mask_to_reg()`, so HCI-level writers pass `d->int_mask`, not `~d->int_mask` as the vendor's `ssv_hci.c` does into its `irq_setmask` (a first fix removed a double complement that inverted the mask written at `hci_start()`: RX/RESOURCE_LOW ended up masked and everything else enabled) |
 | interface reset | vendor `interface_reset` (`ssv6xxx_sdio_reset()`, ported verbatim): the three RX flows to `M_ENG_MACRX\|(M_ENG_TRASH_CAN<<4)`, then `SSV6XXX_HOST_CMD_PS` (dummy 0), then the PMU wakeup (`REG_PMU_WAKEUP` 1, 10 ms, 0); used by probe (as the vendor does). The firmware-hung recovery that also called it was removed (todo.md) |
 | bus clock | never set by the driver: the SDIO stack owns it (DT `max-frequency` / mmc host config, §7.25); `ssv6xxx_ng_bus_clock()` only reads `host->ios.clock` back for the `ifup: done` line |
+
+**Per-request accounting.** The five transfer counters in `stats` (`cmd52`,
+`cmd53_reg`, `cmd53_sram`, `cmd53_tx`, `cmd53_rx`) count the **requests the mmc
+core is asked to emit**, not semantic operations: `read_reg()` adds two (the
+address write and the data read are two CMD53s), `write_reg()` and each word of
+`write_zero_block()` one, an SRAM payload one, a frame one, and a frame write
+that is retried one more per attempt. Their sum is the `sdio_req` line, the
+quantity `/proc/interrupts` counts and the one a frame's cost is made of: three
+requests per RX frame (the snapshot's register access, two CMD53s, plus the
+payload) plus the ISR's own status read, and four per TX drain round
+(`ADR_TX_ID_ALL_INFO` and `_INFO2`, two CMD53s each). No transfer of this driver
+splits into more than one request - the largest is a 32 KiB firmware block, 256
+blocks of 128, under the 511-block cap of IO_RW_EXTENDED - which is what makes
+the counters comparable with the interrupt count. Every byte access goes through the counted
+primitive (`ssv6xxx_ng_sdio_readb_nc()`); the RX snapshot used to call
+`sdio_readb()` directly, which bypassed the accounting and made every drain look
+three requests cheaper than it was. The two CMD52s of the probe-time PMU wakeup stay outside, on
+purpose: they belong to probe, not to the running interface.
+
+**The RX snapshot, and where the requests go.** Measured 2026-12 on an
+RK322x with `iperf3 -R` (50 MHz bus): the byte path this replaced cost 218 µs of
+stage 1 per frame, of which the payload was 65 µs (1625 bytes at 25 MB/s) and the
+remaining ~153 µs was 4.35 requests at ~35 µs of round trip each. Three of those
+were the snapshot: `INT_STATUS` at 0x08 and the two `CARD_PKT_LEN` bytes at
+0x10/0x11, each a separate CMD52 — **70 % of every request the driver issued**.
+They are 8 bytes apart, so a single-transfer form would have been one 10-byte
+CMD53 over 0x08..0x11, not the "4 bytes at 0x08" an earlier plan assumed; that
+would not reach the length at all. No CMD53 form works on those registers. Four shapes were measured on an RK322x,
+each validated against the byte path:
+
+| shape | result |
+|---|---|
+| 10 bytes at 0x08, incrementing (`sdio_memcpy_fromio`) | `-ETIMEDOUT` (-110) |
+| 10 bytes at 0x08, fixed address (`sdio_readsb`) | `-ETIMEDOUT` (-110) |
+| 2 bytes at 0x10, incrementing | `-ETIMEDOUT` (-110) |
+| 1 byte at 0x08, fixed address | `-ETIMEDOUT` (-110) |
+
+So it is neither the incrementing form nor the transfer length: this function
+answers no IO_RW_EXTENDED for its byte registers at all, which is why every
+shipped vendor build addresses them one CMD52 at a time. Each attempt burns the
+mmc core's ~336 ms timeout and the link survives it (21087 frames later, 0
+`frame_err_rx`, `bus_err_streak` 0), so the 2025 wedge came from *using* a length
+out of a torn read, not from the timeout itself. Three CMD52s would be the floor
+of the *byte* path on this chip, which is why the drain does not use it: see
+below. The experiment's code was removed once measured (`byte_err` records any
+recurrence).
+
+The RX drain inputs come from `ADR_SYSTEM_INFORMATION_REG` (`SD_REG_BASE + 0x1c`)
+through the register window: bits 0-15 are `GET_RX_PACKET_LENGTH2` (the staged
+length) and bit 16 `RX_INT1` (the gate). A register access is an address write
+plus a data read, so **2 requests instead of the 3 CMD52s** of the byte path, and
+the gate comes from the same 32-bit read as the length. This is the driver's only
+path (`ssv6xxx_ng_rx_peek_status()` is that read and nothing else). The vendor's
+generated headers define both fields but no vendor code ever reads them, so they
+were proven before being adopted: on a measured session every snapshot was taken
+both ways and compared, length and gate — 54132 snapshots, zero disagreements,
+exactly one per frame plus one per drain run.
+
+**Measured 2026-12.** Total requests per frame went 4.55 -> 3.48 and `cmd52`
+collapsed from ~3.4 per frame to 0.19 (only the ISR status read), yet stage 1 went
+only 218 -> 207 us. A register access is two CMD53s and on this host a CMD53 costs
+~41 us against ~35 us for a CMD52, so trading 3x35 for 2x41 saves ~23 us of request
+time, not 35: the transfer *count*
+fell by one, the transfer *cost* fell less. What remains per frame is the register
+read (2 requests) plus the payload (65 us of the 207), and there is no fixed
+address port to drop the address write.
 
 Every buffer handed to `sdio_memcpy_*io()` is `kmalloc()`'d (skb data or an
 explicit bounce buffer): `request_firmware()` returns a `vmalloc()` region,
@@ -1137,9 +1207,16 @@ enforced structurally, not with ad-hoc locks. Three workqueues exist:
   `rx_deliver_work` (stage 2, `ieee80211_rx_ni()`), `tx_done_work`
   (`ieee80211_tx_status_ni()`, for both of its lists), `ampdu_work`'s
   releases.
-* `d->rx_wq`, unbound with max_active 1 — the mac80211-free bus side:
-  `rx_work` (stage 1). It runs concurrently with `d->wq`, so
+* `d->rx_wq`, unbound with max_active 1 and `WQ_HIGHPRI` — the mac80211-free
+  bus side: `rx_work` (stage 1). It runs concurrently with `d->wq`, so
   the bus reads the next batch while mac80211 processes the previous one.
+  The high priority is measured, not stylistic: without it `rx_work` waited
+  927 µs on average between `queue_work()` and its first read
+  (`rx_wq_lat_ns / rx_wq_lat_n`, 2026-12-11, 1.93 s of a 10 s run), all of it
+  worker wake-up latency on a dedicated queue. The TX drain is left at normal
+  priority: its rounds are mostly the firmware's resource doorbell and their
+  1.4 ms is spent waiting for the RX claim, so raising it would only invert
+  the wait (mt76 instead runs one low-priority RT kthread for tx+rx).
 * `d->tx_wq`, unbound with max_active 1 — the HCI TX drain
   (`hci_kick_work`): also mac80211-free, also SDIO I/O only. It runs
   concurrently with `d->wq` and `d->rx_wq`, so a drain never waits behind a
@@ -1409,6 +1486,16 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
     that run concurrently — their sum can exceed the wall time, and a
     `rx_deliver_ns` clearly larger than `rx_work_ns` is the signature the
     overlap is paying off (before, the two alternated on one workqueue).
+    Two more groups exist to read a drain's cost instead of guessing it:
+    `isr_calls`, `isr_rx`, `isr_resource_low` (entries into the SDIO IRQ
+    handler and how many of them saw each source asserted; the handler does not
+    mask its sources, so `isr_calls / rx_frames` above ~1 is re-entry on a source
+    nobody has masked yet, each entry costing one CMD52 and a `queue_work()`),
+    and `hci_rounds` / `hci_round_ns` (rounds of `hci_do_tx()` timed from entry to
+    the mask decision, so `hci_round_ns / hci_rounds` is the round and
+    `hci_rounds / tx_frames` the number of kicks a frame costs - both including
+    the four-request resource readout at the head of every round). §5.1 defines
+    what the five per-request counters count; `sdio_req` is their sum.
     Despite being diagnostic, the counters must not cost what they measure:
     on 32-bit ARM an `atomic64_t` update is a hashed spinlock with IRQs off, so
     `ba_retry`/`ba_beyond` are accumulated inside the BA walk and added once per
@@ -1601,6 +1688,20 @@ vendor prints "Call Help" and sleeps forever in `init_hw()`).
     a download fails on a board whose host runs faster than the boot path
     tolerates, lower `max-frequency` in the DT rather than reintroducing the
     poke.
+
+26. **The RX drain takes its gate and staged length from one register read, not
+   from three byte reads.** The vendor reads `INT_STATUS` and the two
+   `CARD_PKT_LEN` bytes one CMD52 at a time (`hwif/sdio/sdio.c`), which here is 3
+   of the 4.4 bus requests a received frame cost. The drain reads
+   `ADR_SYSTEM_INFORMATION_REG` instead (`GET_RX_PACKET_LENGTH2` in bits 0-15,
+   `RX_INT1` in bit 16): an address write plus a data read, so 2 requests, on the
+   same register window the TX drain uses for `ADR_TX_ID_ALL_INFO`. The deviation
+   is on the bus, not in the protocol: the values are the ones the vendor reads,
+   from the register its own header defines them in. Those two fields are defined
+   but read by no vendor code, so they were proven on hardware before being
+   adopted — every snapshot of a measured session compared against the byte reads,
+   zero disagreements — and that evidence is what replaced the fallback path
+   (§5.1).
 
 ## 8. Verification
 

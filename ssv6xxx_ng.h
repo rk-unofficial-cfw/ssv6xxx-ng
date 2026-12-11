@@ -54,8 +54,17 @@
 #define SSV6XXX_NG_REG_INT_STATUS	(SSV6XXX_NG_BASE_SDIO + 0x08)
 #define SSV6XXX_NG_REG_INT_TRIGGER	(SSV6XXX_NG_BASE_SDIO + 0x09)
 #define SSV6XXX_NG_REG_FN1_STATUS	(SSV6XXX_NG_BASE_SDIO + 0x0c)
-#define SSV6XXX_NG_REG_CARD_PKT_LEN_0	(SSV6XXX_NG_BASE_SDIO + 0x10)
-#define SSV6XXX_NG_REG_CARD_PKT_LEN_1	(SSV6XXX_NG_BASE_SDIO + 0x11)
+/*
+ * The RX drain inputs: ADR_SYSTEM_INFORMATION_REG (SD_REG_BASE + 0x1c) carries
+ * the staged length in bits 0-15 (GET_RX_PACKET_LENGTH2) and the RX gate in bit
+ * 16 (RX_INT1), so one register access - an address write plus a data read, i.e.
+ * 2 requests - gives both. The same values are also single bytes at Fn1
+ * 0x10/0x11 (CARD_PKT_LEN), which is what the vendor reads, one CMD52 each; the
+ * register route was compared against those bytes on every snapshot of a
+ * measured session with no disagreement (spec.md 5.1).
+ */
+#define SSV6XXX_NG_SYSINFO_RX_LEN_MASK		0x0000ffffu
+#define SSV6XXX_NG_SYSINFO_RX_INT		BIT(16)
 #define SSV6XXX_NG_REG_OUTPUT_TIMING	(SSV6XXX_NG_BASE_SDIO + 0x55)
 #define SSV6XXX_NG_REG_PMU_WAKEUP	(SSV6XXX_NG_BASE_SDIO + 0x67)
 #define SSV6XXX_NG_REG_REG_IO_PORT_0	(SSV6XXX_NG_BASE_SDIO + 0x70)
@@ -505,12 +514,25 @@ struct ssv6xxx_ng_hci_txq_info2 {
 	u32 rsvd : 11;
 };
 
-/* Data-path counters, exported through <wiphy debugfs>/stats. */
+/*
+ * Data-path counters, exported through <wiphy debugfs>/stats.
+ *
+ * The five transfer counters (cmd52, cmd53_reg, cmd53_sram, cmd53_tx,
+ * cmd53_rx) are per-request, not per-semantic-operation: one increment for
+ * every CMD52/CMD53 the mmc core is asked to emit, retries included, which is
+ * what /proc/interrupts counts and what the cost of a frame is made of. Their
+ * sum is printed as sdio_req (debugfs.c). A register read is two of them (the
+ * address write and the data read are two CMD53s), a frame is one, a drain
+ * round's resource readout is four. Every transfer this driver issues fits in
+ * one request: the largest is a 32 KiB firmware block, 256 blocks of the
+ * 128-byte block size, under the 511-block cap of IO_RW_EXTENDED.
+ */
 struct ssv6xxx_ng_stats {
-	atomic64_t cmd52;		/* byte register accesses */
-	atomic64_t cmd53_reg;		/* register-window transfers */
-	atomic64_t cmd53_tx;		/* TX frame transfers */
-	atomic64_t cmd53_rx;		/* RX frame transfers */
+	atomic64_t cmd52;		/* Fn1/CCCR CMD52s */
+	atomic64_t cmd53_reg;		/* register-window CMD53s */
+	atomic64_t cmd53_sram;		/* SRAM payload CMD53s */
+	atomic64_t cmd53_tx;		/* TX frame CMD53s */
+	atomic64_t cmd53_rx;		/* RX frame CMD53s */
 	atomic64_t bytes_tx;
 	atomic64_t bytes_rx;
 	atomic64_t tx_frames;		/* frames handed to SDIO */
@@ -554,6 +576,23 @@ struct ssv6xxx_ng_stats {
 	atomic64_t rx_work_ns;		/* busy time per work item */
 	atomic64_t rx_deliver_ns;
 	atomic64_t tx_work_ns;
+	/*
+	 * Interrupt and drain-round instrumentation. hci_rounds counts the
+	 * rounds of hci_do_tx(), timed from entry to the mask decision: the
+	 * cost of a round is what a TX kick pays before the bus is free again,
+	 * and the two resource registers read at its head are four of the
+	 * requests counted above - the ratio hci_rounds / tx_frames says how
+	 * much of the TX path is the resource readout. The isr_* counters say
+	 * how often the SDIO IRQ handler runs per frame (isr_calls /
+	 * rx_frames): the handler does not mask its sources, so a source left
+	 * asserted until the work item drains it re-enters here, and each
+	 * re-entry is one CMD52 plus a queue_work().
+	 */
+	atomic64_t hci_rounds;
+	atomic64_t hci_round_ns;
+	atomic64_t isr_calls;
+	atomic64_t isr_rx;		/* ... with INT_RX asserted */
+	atomic64_t isr_resource_low;	/* ... with RESOURCE_LOW asserted */
 	/* RX scatter: removed - see the verdict comment in rx.c / todo.md. */
 
 	/*
@@ -579,6 +618,7 @@ struct ssv6xxx_ng_dev {
 	unsigned int data_io_port;
 	unsigned int reg_io_port;
 	bool irq_claimed;
+
 
 	struct ssv6xxx_ng_hw sh;
 	struct ssv6xxx_ng_tx tx;
@@ -767,8 +807,10 @@ int ssv6xxx_ng_bus_write_skb(struct ssv6xxx_ng_dev *d, struct sk_buff *skb);
 int ssv6xxx_ng_bus_read_frame(struct ssv6xxx_ng_dev *d, void *buf,
 			      unsigned int readsize);
 /*
- * One snapshot of the RX drain inputs: INT_STATUS and CARD_PKT_LEN (CMD52
- * only - the Fn1 registers are in the CCCR/FBR region, no CMD53 there).
+ * One snapshot of the RX drain inputs: INT_STATUS (0x08) and CARD_PKT_LEN
+ * (0x10/0x11), three CMD52s. Measured: no CMD53 form works on those registers
+ * (-110 in every shape, a single byte included), so three requests is this
+ * chip's floor - see the comment in sdio.c and spec.md §5.1.
  */
 int ssv6xxx_ng_rx_peek_status(struct ssv6xxx_ng_dev *d, u8 *status, u16 *len);
 int ssv6xxx_ng_bus_read_discard(struct ssv6xxx_ng_dev *d, unsigned int readsize);

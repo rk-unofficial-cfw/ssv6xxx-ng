@@ -19,6 +19,7 @@
 
 #include <linux/kernel.h>
 #include <linux/limits.h>
+#include <linux/ktime.h>
 #include <linux/skbuff.h>
 
 #include "ssv6xxx_ng.h"
@@ -83,12 +84,13 @@ int ssv6xxx_ng_hci_enqueue(struct ssv6xxx_ng_dev *d, struct sk_buff *skb,
 		ssv6xxx_ng_tx_flow_control(d, hw_txq->txq_no, true);
 
 	/*
-	 * Kick the drain: hci_work() re-arms RESOURCE_LOW (so a resource-
-	 * starved leftover is retried when the firmware asserts it) and then
-	 * drains the queues. Every producer kicks — mac80211 frames via
-	 * tx_drain, A-MPDU flushes and BA-walk retries alike — so the TX path
-	 * never depends on RX activity and the firmware assert is needed only
-	 * for frames left queued on exhausted resources. The drain runs on
+	 * Kick the drain: hci_do_tx() arms RESOURCE_LOW itself when it leaves
+	 * frames queued (so a resource-starved leftover is retried when the
+	 * firmware asserts it) and then drains the queues. Every producer
+	 * kicks — mac80211 frames via tx_drain, A-MPDU flushes and BA-walk
+	 * retries alike — so the TX path never depends on RX activity and the
+	 * firmware assert is needed only for frames left queued on exhausted
+	 * resources. The drain runs on
 	 * the dedicated TX workqueue (d->tx_wq): it is SDIO I/O only and must
 	 * not wait behind a mac80211 delivery on the ordered queue
 	 * (perf-plan.md item 2).
@@ -417,6 +419,7 @@ static void ssv6xxx_ng_hci_do_tx(struct ssv6xxx_ng_dev *d)
 	u32 budget;
 	bool busy = false;
 	unsigned long flags;
+	ktime_t round_start = ktime_get();
 
 	skb_queue_head_init(&done);
 
@@ -540,6 +543,18 @@ static void ssv6xxx_ng_hci_do_tx(struct ssv6xxx_ng_dev *d)
 		ssv6xxx_ng_hci_irq_setmask(d, regval);
 	}
 	mutex_unlock(&d->hci_mutex);
+
+	/*
+	 * Round cost, from entry to the mask decision: what one TX kick pays
+	 * on the bus before it lets go, including the resource readout (four
+	 * requests) it always pays at the head. hci_round_ns / hci_rounds is
+	 * the round and hci_rounds / tx_frames the number of kicks a frame
+	 * costs under a given workload - the two numbers an amortised
+	 * resource readout (T1) has to move.
+	 */
+	SSV6XXX_NG_STAT_INC(d, hci_rounds);
+	SSV6XXX_NG_STAT_ADD(d, hci_round_ns,
+			    ktime_to_ns(ktime_sub(ktime_get(), round_start)));
 
 	/*
 	 * Stall bookkeeping (fields are drain_mutex-serialised): a non-empty
